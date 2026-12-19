@@ -15,7 +15,7 @@ written in Rust (egui). By TA4SO.
 - **Measurements:** channel spectrum, a wideband view with harmonics and mixer products, waterfall, oscilloscope (RF and I/Q), signal and noise levels from stage to stage, two markers, power sweep with 1 dB compression point and IP3, constellation, EVM, channel power, adjacent channel, IM3, noise figure
 - **Sound:** AM, FM, SSB, CW, Morse, RTTY and FT8 are received at the probe and played through the output you choose, with the SINAD of the sound
 - **Files:** the File menu saves and opens setups (readable text), saves the window as PNG and the signal at the probe as I/Q WAV for SDR programs
-- Seventeen ready-made experiments, each about one effect
+- Eighteen ready-made experiments, each about one effect
 
 Click a stage to put the probe on its output. Drag stages to reorder them. Delete removes the selected
 stage, the space bar stops the picture, Ctrl+S and Ctrl+O save and open a setup. The interface is in English; TR at the top right switches it to Turkish.
@@ -53,11 +53,39 @@ Turkish. A setup file (*File*, *Save setup*) helps to show what you saw.
 
 On Linux the sound output needs the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
 
+## Compared with real hardware
+
+Signals from StageScope were sent into a cable with an AD9361 radio and read with a tinySA Ultra. The
+level was set once with a plain carrier; nothing else was fitted.
+
+| At 435 MHz | Measured minus calculated |
+|---|---|
+| AM, 1 kHz tone, 70 % | -0.1 dB |
+| FM, 1 kHz tone, 2.4 kHz deviation | -0.5 dB |
+| QPSK, 250 kBd | +0.6 dB |
+| 16-QAM as it leaves the overdriven amplifier | below 0.1 dB, its shoulders too |
+| Power sweep of a real LNA module, far into saturation | 0.2 dB rms |
+| IM3 of the same LNA with two tones | 2 dB rms |
+
+![16-QAM before and after an overdriven amplifier: calculated and measured spectrum](docs/bench.png)
+
+The first four lines compare the power of the signal, summed over the part of the spectrum within 20 dB
+of the top. The flat floor in the picture is the noise of the tinySA. For the LNA, its measured gain, IP3 and
+saturated output were entered in StageScope.
+
+A real mixer (HMC213, LO at 2400 MHz) also did what the experiments show: 2835 and 1965 MHz both came
+out at 435 MHz at the same level, the lower one with its band reversed. The spurs of the transmitter
+used as LO turned up on every signal, which gave us the experiment *A dirty LO*.
+
+`tools/bench.py` repeats the comparison of the first four signals with your own radio and tinySA Ultra.
+It transmits, so connect the radio with a cable and an attenuator, never with an antenna.
+
 ## Limits of the model
 
 - The channel is calculated in complex baseband around its carrier. Harmonics, mixer products and distant signals travel as separate bands and make no new products with each other.
-- Amplifiers compress along a soft curve set by IP3. The 1 dB compression point lies 8.9 dB below the input IP3 and the input IP2 20 dB above it. There are no harmonics beyond the third.
+- Amplifiers bend softly as their input IP3 says, then stop hard at their saturated output. The shape of the hard part comes from an amplifier module sold as TQP3M9037, measured at 435 MHz. The input IP2 lies 20 dB above the input IP3. There are no harmonics beyond the third.
 - Signals at the image frequency land in the channel, but the extra noise from the image is left out.
+- The spurs of a mixer's LO are one steady swing of its phase: at most two pairs of lines, and only those that fit into the calculated band.
 - The ADC treats rounding as white noise. Clipping makes no harmonics of its own, and noise from far outside the channel does not fold in.
 - Sound is received with the noise figure of the analyser, 24 dB. A reversed sideband is tuned in automatically.
 - The oscilloscope is ideal: no noise of its own and no bandwidth limit.

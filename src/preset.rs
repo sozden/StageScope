@@ -20,7 +20,7 @@ fn src(kind: Kind, dbm: f64) -> Source {
     Source { kind, dbm, ..Default::default() }
 }
 
-pub const ALL: [Preset; 17] = [
+pub const ALL: [Preset; 18] = [
     Preset {
         name: ("The AM envelope", "AM zarfı"),
         text: (
@@ -202,10 +202,20 @@ pub const ALL: [Preset; 17] = [
         ),
         src: || Source { fc_mhz: 2400.25, ..src(Kind::Ssb, -7.0) },
         chain: &[
-            (Type::Pa, true, &[(0, 40.0), (2, 15.0)]),
+            (Type::Pa, true, &[(0, 40.0), (2, 15.0), (3, 46.0)]),
             (Type::Path, true, &[(0, 38600.0), (1, 41.0)]),
             (Type::Lna, true, &[(0, 35.0), (1, 2.0)]),
         ],
+        wide: false,
+    },
+    Preset {
+        name: ("A dirty LO", "Kirli LO"),
+        text: (
+            "The carrier is clean, but the phase of the LO swings 15 000 times a second, and the mixer copies that onto everything. A real transmitter we used as LO at 2400 MHz had such spurs, also at −10 dBc but 40 kHz away. Turn LO spurs down to −80 and they are gone; a filter ahead of the mixer does not help.",
+            "Taşıyıcı temiz, ama LO’nun fazı saniyede 15 000 kez sallanıyor ve karıştırıcı bunu her sinyale kopyalıyor. 2400 MHz’te LO olarak kullandığımız gerçek bir vericide de böyle izler vardı: yine −10 dBc, ama 40 kHz uzakta. LO izlerini −80’e indir, kaybolurlar; karıştırıcıdan önceki süzgeç işe yaramaz.",
+        ),
+        src: || Source { fc_mhz: 1965.0, ..src(Kind::Cw, -20.0) },
+        chain: &[(Type::Mixer, true, &[(0, 2400.0), (1, 9.0), (3, -10.0), (4, 15.0)]), (Type::Lpf, true, &[(2, 9.0)])],
         wide: false,
     },
 ];

@@ -232,6 +232,26 @@ fn image_lands_in_the_channel_until_filtered() {
     near(zone(&fr, What::Sum).unwrap().0, 860.0, 1e-9, "sum product");
 }
 
+/// A HackRF One used as LO, measured with a tinySA Ultra: 40 kHz to either side of its carrier
+/// lie spurs of -10 dBc at 2400 MHz, and the mixer (HMC213) hands them on.
+#[test]
+fn a_dirty_lo_soils_every_signal() {
+    let mut d = Dsp::default();
+    let s = Source { fc_mhz: 1965.0, ..src(Kind::Cw, -20.0) };
+    for level in [-6.0, -10.0, -14.5, -26.0] {
+        let (fr, p) = measure(&s, &[block(Type::Mixer, &[2400.0, 9.0, -130.0, level, 40.0])], 2048, &mut d);
+        let mid = line(&fr, &p, 0.0, &mut d);
+        for f in [-40e3, 40e3] {
+            near(line(&fr, &p, f, &mut d) - mid, level, 0.2, "spur");
+        }
+        // the second pair at 80 kHz is out of the band and must not fold back to 20 kHz
+        assert!(line(&fr, &p, 20e3, &mut d) < -80.0);
+    }
+    let (fr, p) = measure(&s, &[block(Type::Mixer, &[2400.0, 9.0, -130.0])], 2048, &mut d);
+    near(line(&fr, &p, 0.0, &mut d), -29.0, 0.1, "clean carrier");
+    assert!(line(&fr, &p, 40e3, &mut d) < -80.0, "clean LO");
+}
+
 #[test]
 fn wideband_lines_read_their_power() {
     let mut d = Dsp::default();
@@ -306,7 +326,7 @@ fn a_converter_clips_at_full_scale() {
 fn levels_follow_gain_noise_figure_and_limits() {
     let mut d = Dsp::default();
     let s = src(Kind::Qpsk, -70.0);
-    let c = [block(Type::Att, &[10.0]), block(Type::Lna, &[20.0, 2.0, -5.0])];
+    let c = [block(Type::Att, &[10.0]), block(Type::Lna, &[20.0, 2.0, -5.0, 60.0])];
     let fr = run(&s, &c, &mut d);
     let v = levels(&c, &fr, &mut d);
     let ktb = db(kt() * fr.sig.bw);
@@ -314,7 +334,7 @@ fn levels_follow_gain_noise_figure_and_limits() {
         near(db(l.signal), sig, 0.2, "signal");
         near(db(l.noise) - ktb, noise, 0.01, "noise");
     }
-    near(v[2].limit.unwrap(), -5.0 - P1_BELOW_IP3 + 19.0, 1e-9, "output limit");
+    near(v[2].limit.unwrap(), -5.0 - P1_BELOW_IP3 + 19.0, 0.05, "output limit");
     assert!(v[1].limit.is_none());
     // the last entry is what the analyser makes of it
     near(db(v[3].signal / v[3].noise), -70.0 - ktb - plan(&s, &c).nf, 0.2, "SNR at the analyser");
@@ -401,7 +421,7 @@ fn an_echo_cuts_notches_where_it_should() {
 #[test]
 fn a_power_sweep_finds_the_data_sheet_values() {
     let mut d = Dsp::default();
-    let c = [block(Type::Interferer, &[0.0, 1.6]), block(Type::Lna, &[20.0, 2.0, -5.0])];
+    let c = [block(Type::Interferer, &[0.0, 1.6]), block(Type::Lna, &[20.0, 2.0, -5.0, 60.0])];
     let v: Vec<_> = (0..56).map(|i| sweep_step(&src(Kind::Qpsk, 0.0), &c, -90.0 + 2.0 * i as f64, &mut d)).collect();
     let l = linearity(&v);
     near(l.gain, 20.0, 0.1, "gain");
@@ -411,6 +431,26 @@ fn a_power_sweep_finds_the_data_sheet_values() {
     let v: Vec<_> = (0..56).map(|i| sweep_step(&src(Kind::Cw, 0.0), &[block(Type::Att, &[10.0])], -90.0 + 2.0 * i as f64, &mut d)).collect();
     let l = linearity(&v);
     assert!(l.iip3.is_none() && l.p1db.is_none());
+}
+
+/// HTOOL HT004 (sold as TQP3M9037) at 435 MHz, measured with a tinySA Ultra: gain 25.2 dB, input IP3
+/// 2.6 dBm, saturated output 18.6 dBm. From battery and from USB it behaves the same.
+#[test]
+fn a_real_amplifier_is_followed_into_saturation() {
+    let mut d = Dsp::default();
+    let amp = [block(Type::Lna, &[25.2, 0.8, 2.6, 18.6])];
+    let mut at = |dbm: f64| sweep_step(&src(Kind::Cw, 0.0), &amp, dbm, &mut d);
+    for (input, out) in [(-35.5, -10.2), (-19.5, 5.8), (-11.5, 13.2), (-7.5, 16.2), (-4.5, 17.8), (-1.5, 18.8), (2.5, 18.2)] {
+        near(at(input).out, out, 0.7, "output");
+    }
+    for (input, im3) in [(-21.5, -50.6), (-17.5, -40.5), (-13.5, -31.6), (-9.5, -20.6)] {
+        // `input` is the level of one tone
+        let s = at(input);
+        near(s.im3 - s.tone, im3, 3.2, "IM3");
+    }
+    // the limit shown is the real compression point
+    let l = amp[0].limit().unwrap();
+    near(at(l).out - l, 24.2, 0.05, "P1dB");
 }
 
 #[test]

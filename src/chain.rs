@@ -61,15 +61,17 @@ const fn p(
     Param { name: (en, tr), def, min, max, step, unit }
 }
 
-const LNA: [Param; 3] = [
+const LNA: [Param; 4] = [
     p("Gain", "Kazanç", 20.0, 0.0, 40.0, 1.0, "dB"),
     p("Noise figure", "Gürültü sayısı", 0.8, 0.2, 8.0, 0.1, "dB"),
     p("Input IP3", "Giriş IP3", -5.0, -30.0, 30.0, 1.0, "dBm"),
+    p("Saturated output", "Doyum gücü (çıkış)", 8.0, -20.0, 60.0, 1.0, "dBm"),
 ];
-const PA: [Param; 3] = [
+const PA: [Param; 4] = [
     p("Gain", "Kazanç", 30.0, 0.0, 45.0, 1.0, "dB"),
     p("Noise figure", "Gürültü sayısı", 6.0, 1.0, 12.0, 0.5, "dB"),
     p("Input IP3", "Giriş IP3", 8.0, -20.0, 30.0, 1.0, "dBm"),
+    p("Saturated output", "Doyum gücü (çıkış)", 32.0, -20.0, 60.0, 1.0, "dBm"),
 ];
 const ATT: [Param; 1] = [p("Attenuation", "Zayıflatma", 10.0, 0.0, 60.0, 1.0, "dB")];
 const COAX: [Param; 1] = [p("Length", "Uzunluk", 20.0, 1.0, 100.0, 1.0, "m")];
@@ -82,10 +84,14 @@ const LPF: [Param; 3] = [
     p("Insertion loss", "Araya girme kaybı", 0.5, 0.0, 8.0, 0.5, "dB"),
     p("Order", "Derece", 5.0, 1.0, 9.0, 1.0, ""),
 ];
-const MIXER: [Param; 3] = [
+/// At this level the LO is clean.
+const NO_SPURS: f64 = -80.0;
+const MIXER: [Param; 5] = [
     p("LO frequency", "LO frekansı", 425.0, 1.0, 2500.0, 1.0, "MHz"),
     p("Conversion loss", "Çevrim kaybı", 7.0, 0.0, 12.0, 0.5, "dB"),
     p("Phase noise at 10 kHz", "Faz gürültüsü, 10 kHz", -95.0, -130.0, -50.0, 1.0, "dBc/Hz"),
+    p("LO spurs", "LO izleri", NO_SPURS, NO_SPURS, -6.0, 1.0, "dBc"),
+    p("Spur offset", "İzlerin uzaklığı", 40.0, 0.1, 100.0, 0.1, "kHz"),
 ];
 const INTERFERER: [Param; 2] = [
     p("Power", "Güç", -30.0, -110.0, 10.0, 1.0, "dBm"),
@@ -167,7 +173,49 @@ pub struct Block {
     pub id: u64,
     pub ty: Type,
     pub on: bool,
-    pub p: [f64; 3],
+    #[serde(deserialize_with = "settings")]
+    pub p: [f64; 5],
+}
+
+/// Files from before 0.4 hold three settings; `tidy` fills in what is missing.
+fn settings<'a, D: serde::Deserializer<'a>>(d: D) -> Result<[f64; 5], D::Error> {
+    struct V;
+    impl<'a> serde::de::Visitor<'a> for V {
+        type Value = [f64; 5];
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("up to five numbers")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'a>>(self, mut s: A) -> Result<Self::Value, A::Error> {
+            let mut v = [f64::NAN; 5];
+            for x in &mut v {
+                let Some(y) = s.next_element()? else { break };
+                *x = y;
+            }
+            Ok(v)
+        }
+    }
+    d.deserialize_tuple(5, V)
+}
+
+/// How an amplifier bends: softly as its IP3 says, then hard against its saturated output.
+/// The second curve has no cubic part, so IM3 of small signals is left to the first. Its
+/// steepness comes from a measured amplifier module, sold as TQP3M9037.
+struct Bend {
+    ip3: f64,
+    /// Saturated output over gain, mW.
+    top: f64,
+}
+
+impl Bend {
+    /// Amplitude factor for a total input of `all` mW, and how much of a small signal next to
+    /// `own` mW of it is mirrored to the other side.
+    fn at(&self, own: f64, all: f64) -> (f64, f64) {
+        let load = 1.0 + all * 2.0 / self.ip3;
+        let u = all / load / self.top;
+        let hard = 1.0 + u.powi(3);
+        let m = own / self.ip3 / load + own * u * u / self.top / (load * load) / (2.0 * hard);
+        (load.powf(-0.5) * hard.powf(-1.0 / 6.0), m)
+    }
 }
 
 /// What a stage does on paper, in dB and dBm.
@@ -177,7 +225,7 @@ pub struct Spec {
     pub iip3: Option<f64>,
 }
 
-/// How far the input 1 dB compression point lies below the input IP3 in this model.
+/// How far the input 1 dB compression point lies below the input IP3 where IP3 alone sets it.
 pub const P1_BELOW_IP3: f64 = 8.9;
 /// The input IP2 of every amplifier lies this far above its input IP3.
 pub const IP2_ABOVE_IP3: f64 = 20.0;
@@ -286,7 +334,7 @@ impl Node {
 
 impl Block {
     pub fn new(id: u64, ty: Type) -> Self {
-        let mut v = [0.0; 3];
+        let mut v = [0.0; 5];
         for (a, b) in v.iter_mut().zip(ty.params()) {
             *a = b.def;
         }
@@ -295,9 +343,15 @@ impl Block {
 
     /// Brings values from a file into the range of their sliders.
     pub fn tidy(&mut self) {
-        for (v, p) in self.p.iter_mut().zip(self.ty.params()) {
+        let all = self.ty.params();
+        if matches!(self.ty, Type::Lna | Type::Pa) && self.p[3].is_nan() {
+            // without this setting the output stopped 3 dB below gain plus input IP3
+            self.p[3] = self.p[0] + self.p[2];
+        }
+        for (v, p) in self.p.iter_mut().zip(all) {
             *v = if v.is_finite() { v.clamp(p.min, p.max) } else { p.def };
         }
+        self.p[all.len()..].fill(0.0);
     }
 
     /// Loss at `f` MHz while the chain is tuned to `f0`; amplifiers and sources have none.
@@ -335,10 +389,22 @@ impl Block {
     /// The input level this stage cannot take, dBm: 1 dB compression or full scale.
     pub fn limit(&self) -> Option<f64> {
         match self.ty {
-            Type::Lna | Type::Pa => Some(self.p[2] - P1_BELOW_IP3),
+            Type::Lna | Type::Pa => {
+                let bend = self.bend();
+                let (mut lo, mut hi) = (-100.0, self.p[2]);
+                for _ in 0..40 {
+                    let x = (lo + hi) / 2.0;
+                    if 2.0 * db(bend.at(0.0, lin(x)).0) < -1.0 { hi = x } else { lo = x }
+                }
+                Some(lo)
+            }
             Type::Adc => Some(self.p[2]),
             _ => None,
         }
+    }
+
+    fn bend(&self) -> Bend {
+        Bend { ip3: lin(self.p[2]), top: lin(self.p[3] - self.p[0]) }
     }
 
     /// Where a signal at `f` MHz comes out.
@@ -438,14 +504,13 @@ impl Block {
             press.iter_mut().zip(z.iq.iter()).for_each(|(p, e)| *p += 2.0 * e.norm_sqr());
         }
         let total = mean(x) + press.iter().sum::<f64>() / 2.0 / N as f64;
-        nd.over = db(total) > iip3 - P1_BELOW_IP3;
+        nd.over = self.limit().is_some_and(|l| db(total) > l);
+        let bend = self.bend();
         let mut kept = 0.0;
         let (mut h2, mut h3) = (Vec::with_capacity(N), Vec::with_capacity(N));
         for (z, p) in x.iter_mut().zip(&mut press) {
-            let load = (z.norm_sqr() + *p) * 2.0 / ip3;
-            let s = 1.0 / (1.0 + load).sqrt();
             // a strong signal in the channel also mirrors part of the noise to its other side
-            let m = z.norm_sqr() / ip3 / (1.0 + load);
+            let (s, m) = bend.at(z.norm_sqr(), z.norm_sqr() + *p);
             kept += s * s * ((1.0 - m).powi(2) + m * m);
             let v = *z * s;
             *z = v * g;
@@ -538,7 +603,7 @@ impl Block {
     fn convert(&self, nd: &mut Node, fs: f64, d: &mut Dsp) {
         let (lo, f, n) = (self.p[0], nd.f_mhz, N as f64);
         let old = std::mem::take(&mut nd.zones);
-        let sum = nd.iq.to_vec();
+        let mut sum = nd.iq.to_vec();
         // with the LO on top, the band comes out reversed
         if lo > f {
             Arc::make_mut(&mut nd.iq).iter_mut().for_each(|z| *z = z.conj());
@@ -558,11 +623,33 @@ impl Block {
             *z = d.rng.gauss() * (l * (1e4 / f).powi(2) * fs * n / 2.0).sqrt();
         }
         d.ifft(&mut ph);
-        for (z, p) in Arc::make_mut(&mut nd.iq).iter_mut().zip(&ph) {
-            *z *= C::from_polar(1.0, SQRT_2 * p.re);
-        }
+        // everything the mixer puts out carries the flaws of its LO
+        let spurs = self.spurs(fs);
+        let osc: Vec<C> = ph.iter().zip(spurs).map(|(p, s)| s * C::from_polar(1.0, SQRT_2 * p.re)).collect();
+        let with = |x: &mut Vec<C>| x.iter_mut().zip(&osc).for_each(|(z, o)| *z *= o);
+        with(Arc::make_mut(&mut nd.iq));
+        with(&mut sum);
         nd.put(What::Sum, lo + f, sum, fs);
-        nd.put(What::Lo, lo, vec![C::new(lin(LO_LEAK).sqrt(), 0.0); N], fs);
+        let a = lin(LO_LEAK).sqrt();
+        nd.put(What::Lo, lo, osc.iter().map(|o| o * a).collect(), fs);
+    }
+
+    /// The LO of a mixer whose phase swings at one steady rate: pairs of lines around it.
+    /// Pairs that do not fit into the calculated band are left out.
+    fn spurs(&self, fs: f64) -> Vec<C> {
+        if self.p[3] <= NO_SPURS {
+            return vec![C::ONE; N];
+        }
+        // swing b with J1(b)/J0(b) at the wanted level, then the first Bessel functions of it
+        let r = lin(self.p[3]).sqrt();
+        let b = 2.0 * r / (1.0 + r * r / 2.0);
+        let j0 = 1.0 - b.powi(2) / 4.0 + b.powi(4) / 64.0;
+        let j1 = b / 2.0 - b.powi(3) / 16.0;
+        let j2 = b.powi(2) / 8.0 - b.powi(4) / 96.0;
+        let step = (self.p[4] * 1e3 * N as f64 / fs).round();
+        let fits = |k: f64| k * step < 0.5 * N as f64;
+        let wave = |i: usize, k: f64| if fits(k) { 2.0 * (TAU * (k * step * i as f64 / N as f64).fract()).cos() } else { 0.0 };
+        (0..N).map(|i| C::new(j0 - j2 * wave(i, 2.0), j1 * wave(i, 1.0))).collect()
     }
 }
 

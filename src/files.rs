@@ -129,8 +129,21 @@ mod tests {
         let text = "(source:(kind:Qpsk,dbm:NaN,rate_khz:0.0,fc_mhz:-5.0),chain:[(id:1,ty:Adc,on:true,p:(99.0,0.0,inf))])";
         let s = Setup::from_text(text).unwrap();
         assert_eq!((s.source.dbm, s.source.rate_khz, s.source.fc_mhz), (-30.0, 25.0, 1.0));
-        assert_eq!(s.chain[0].p, [16.0, 1.0, 10.0]);
+        assert_eq!(s.chain[0].p, [16.0, 1.0, 10.0, 0.0, 0.0]);
         assert!(Setup::from_text("hello").is_err());
+    }
+
+    #[test]
+    fn files_from_before_the_saturation_setting_open() {
+        let text = "(source:(kind:Cw),chain:[(id:1,ty:Lna,on:true,p:(20.0,2.0,-5.0)),(id:2,ty:Att,on:true,p:(10.0,0.0,0.0))])";
+        let s = Setup::from_text(text).unwrap();
+        assert_eq!((s.chain[0].p, s.chain[1].p), ([20.0, 2.0, -5.0, 15.0, 0.0], [10.0, 0.0, 0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn mixers_from_before_the_spurs_have_a_clean_lo() {
+        let text = "(source:(kind:Cw),chain:[(id:1,ty:Mixer,on:true,p:(425.0,7.0,-95.0))])";
+        assert_eq!(Setup::from_text(text).unwrap().chain[0].p, [425.0, 7.0, -95.0, -80.0, 40.0]);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 (2026-12-19)
+
+- Amplifiers have a saturated output of their own; the curve follows a measured amplifier. Older setup files open as before
+- The LO of a mixer can have spurs on both sides, with a ready-made experiment, "A dirty LO"
+- The README compares StageScope with real hardware; `tools/bench.py` repeats the measurement
+
 ## 0.3.3 (2026-12-19)
 
 - A window that opens too small on some Wayland desktops grows to its proper size

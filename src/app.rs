@@ -229,6 +229,8 @@ impl App {
             a.next_id = s.chain.iter().map(|b| b.id).max().unwrap_or(0) + 1;
             a.sel = s.chain.last().map_or(Sel::Modulator, |b| Sel::Block(b.id));
             (a.src, a.chain, a.thumbs, a.wide) = (s.src, s.chain, s.thumbs, s.wide);
+            a.src.tidy();
+            a.chain.iter_mut().for_each(Block::tidy);
             (a.volume, a.output) = (s.volume, s.output);
             a.preset = s.preset.filter(|i| *i < preset::ALL.len());
         }
