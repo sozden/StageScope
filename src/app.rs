@@ -139,6 +139,8 @@ pub struct App {
     sweep: Vec<Sweep>,
     /// Where the next screenshot goes.
     picture: Option<std::path::PathBuf>,
+    /// How often a window that opened too small was asked to grow.
+    grown: u8,
     /// A message about the last file, and when it disappears.
     notice: Option<(String, f64)>,
     last: f64,
@@ -171,6 +173,7 @@ impl App {
             next_id: 1,
             sel: Sel::Modulator,
             probe: usize::MAX,
+            grown: 0,
             preset: None,
             running: true,
             thumbs: Thumbs::Both,
@@ -487,9 +490,19 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        // some Wayland desktops open the window at 640×480, whatever size was asked for
+        let now = ui.ctx().viewport_rect().size();
+        if self.grown < 5 && (now.x < SMALLEST[0] - 1.0 || now.y < SMALLEST[1] - 1.0) {
+            self.grown += 1;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(SIZE.into()));
+        }
         self.draw(ui);
     }
 }
+
+/// The window at the first start, and the smallest one that still holds everything.
+pub const SIZE: [f32; 2] = [1440.0, 920.0];
+pub const SMALLEST: [f32; 2] = [1280.0, 700.0];
 
 impl App {
     fn draw(&mut self, ui: &mut Ui) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 (2026-12-19)
+
+- A window that opens too small on some Wayland desktops grows to its proper size
+
 ## 0.3.2 (2026-12-19)
 
 First public release.

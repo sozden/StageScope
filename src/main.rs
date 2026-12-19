@@ -31,8 +31,8 @@ fn main() -> eframe::Result {
         viewport: ViewportBuilder::default()
             .with_title("StageScope")
             .with_app_id("stagescope")
-            .with_inner_size([1440.0, 920.0])
-            .with_min_inner_size([1280.0, 700.0])
+            .with_inner_size(app::SIZE)
+            .with_min_inner_size(app::SMALLEST)
             .with_icon(icon()),
         centered: true,
         ..Default::default()

@@ -73,7 +73,7 @@ jobs:
           Copy-Item README.md, README.tr.md, CHANGELOG.md $dir/
           Copy-Item LICENSE $dir/LICENSE.txt
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
-          (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
+          (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip`n" | Out-File -Encoding ascii -NoNewline "$dir.zip.sha256"
           gh release upload $env:TAG "$dir.zip" "$dir.zip.sha256" --clobber
 
       - name: Package (Linux)
