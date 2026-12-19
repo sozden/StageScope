@@ -22,18 +22,28 @@ pub enum Kind {
     Qam64,
     Ofdm,
     Lora,
+    Morse,
+    Rtty,
+    Ft8,
+    Psk8,
+    Apsk16,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Cw,
+        Kind::Morse,
         Kind::Am,
         Kind::Fm,
         Kind::Ssb,
         Kind::TwoTone,
+        Kind::Rtty,
+        Kind::Ft8,
         Kind::Gfsk,
         Kind::Bpsk,
         Kind::Qpsk,
+        Kind::Psk8,
+        Kind::Apsk16,
         Kind::Qam16,
         Kind::Qam64,
         Kind::Ofdm,
@@ -54,6 +64,11 @@ impl Kind {
             Kind::Qam64 => "64-QAM",
             Kind::Ofdm => "OFDM",
             Kind::Lora => t("LoRa-like", "LoRa benzeri"),
+            Kind::Morse => t("Morse keying", "Mors"),
+            Kind::Rtty => "RTTY",
+            Kind::Ft8 => "FT8",
+            Kind::Psk8 => "8PSK (DVB-S2)",
+            Kind::Apsk16 => "16APSK (DVB-S2)",
         }
     }
 
@@ -107,6 +122,26 @@ impl Kind {
                 "Chirps that sweep the band from end to end. The envelope is constant; the I/Q view shows the frequency sliding.",
                 "Bandı baştan sona tarayan cıvıltılar. Zarf sabittir; I/Q görünümünde frekansın kaydığı görülür.",
             ),
+            Kind::Morse => t(
+                "A carrier switched on and off with the word PARIS. Hard edges spread clicks far to both sides; a few milliseconds of rise time remove them.",
+                "PARIS sözcüğüyle açılıp kapanan taşıyıcı. Sert kenarlar iki yana tıkırtı yayar; birkaç milisaniyelik yükselme süresi bunu giderir.",
+            ),
+            Kind::Rtty => t(
+                "Text at 45.45 baud in the five-bit Baudot code. The carrier jumps between two tones, the higher one for a mark. The waterfall shows both tracks.",
+                "Beş bitlik Baudot koduyla 45,45 baud yazı. Taşıyıcı iki ton arasında atlar, üstteki “mark” tonudur. Şelalede iki iz görünür.",
+            ),
+            Kind::Ft8 => t(
+                "One whole transmission: 79 symbols on eight tones, only 50 Hz wide. The message is random, the three sync patterns are real. The waterfall shows the steps.",
+                "Baştan sona bir gönderme: sekiz tonda 79 sembol, yalnız 50 Hz geniş. Mesaj rastgele, üç eşleme deseni gerçek. Adımlar şelalede görünür.",
+            ),
+            Kind::Psk8 => t(
+                "Three bits per symbol in eight phases. All points have the same amplitude, so it takes compression better than QAM. Used by satellite television.",
+                "Sekiz fazda sembol başına üç bit. Bütün noktalar eş genliktedir, bu yüzden sıkışmaya QAM’den iyi dayanır. Uydu televizyonu kullanır.",
+            ),
+            Kind::Apsk16 => t(
+                "Two rings instead of a square. With only two amplitudes a satellite amplifier can run closer to its limit than with 16-QAM.",
+                "Kare yerine iki halka. Yalnız iki genlik olduğundan uydu yükselteci 16-QAM’e göre sınırına daha yakın çalışabilir.",
+            ),
         }
     }
 
@@ -115,7 +150,7 @@ impl Kind {
     }
 
     pub fn has_rate(self) -> bool {
-        matches!(self, Kind::Gfsk | Kind::Ofdm | Kind::Lora) || self.levels() > 0
+        matches!(self, Kind::Gfsk | Kind::Ofdm | Kind::Lora) || !self.points().is_empty()
     }
 
     /// For `has_rate`: the setting is a bandwidth, not a symbol rate.
@@ -123,19 +158,49 @@ impl Kind {
         matches!(self, Kind::Ofdm | Kind::Lora)
     }
 
-    /// Levels per axis of the single-carrier digital kinds.
-    fn levels(self) -> usize {
+    /// The message jumps from value to value.
+    pub fn is_digital(self) -> bool {
+        self.has_rate() || matches!(self, Kind::Rtty | Kind::Ft8)
+    }
+
+    /// Frames of several seconds. The waterfall shows how they change within a frame:
+    /// window length and distance between its rows, in samples.
+    pub fn rows(self) -> Option<(usize, usize)> {
         match self {
-            Kind::Bpsk => 1,
-            Kind::Qpsk => 2,
-            Kind::Qam16 => 4,
-            Kind::Qam64 => 8,
-            _ => 0,
+            Kind::Morse => Some((256, 102)),
+            Kind::Rtty => Some((128, 48)),
+            Kind::Ft8 => Some((400, 102)),
+            Kind::Lora => Some((128, 32)),
+            _ => None,
+        }
+    }
+
+    /// The constellation of the single-carrier digital kinds, mean power one.
+    fn points(self) -> Vec<C> {
+        let square = |l: i32| -> Vec<C> {
+            let axis = move || (0..l).map(move |i| f64::from(2 * i + 1 - l));
+            let q = (2.0 * f64::from(l * l - 1) / 3.0).sqrt();
+            axis().flat_map(|a| axis().map(move |b| C::new(a, b) / q)).collect()
+        };
+        let ring = |n: usize, r: f64| (0..n).map(move |i| C::from_polar(r, TAU * (i as f64 + 0.5) / n as f64));
+        match self {
+            Kind::Bpsk => vec![C::ONE, -C::ONE],
+            Kind::Qpsk => square(2),
+            Kind::Qam16 => square(4),
+            Kind::Qam64 => square(8),
+            Kind::Psk8 => ring(8, 1.0).collect(),
+            Kind::Apsk16 => {
+                // the ring ratio of DVB-S2 at code rate 2/3
+                let (g, n) = (3.15, (4.0 + 12.0 * 3.15f64.powi(2)) / 16.0);
+                ring(4, 1.0 / n.sqrt()).chain(ring(12, g / n.sqrt())).collect()
+            }
+            _ => vec![],
         }
     }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Source {
     pub kind: Kind,
     pub fc_mhz: f64,
@@ -147,6 +212,11 @@ pub struct Source {
     pub dev_khz: f64,
     pub rate_khz: f64,
     pub spacing_khz: f64,
+    /// Morse speed and the rise time of its edges.
+    pub wpm: f64,
+    pub rise_ms: f64,
+    /// Distance of the two RTTY tones.
+    pub shift_hz: f64,
 }
 
 impl Default for Source {
@@ -161,6 +231,9 @@ impl Default for Source {
             dev_khz: 2.4,
             rate_khz: 250.0,
             spacing_khz: 10.0,
+            wpm: 20.0,
+            rise_ms: 5.0,
+            shift_hz: 170.0,
         }
     }
 }
@@ -175,11 +248,69 @@ pub struct Signal {
     pub ctr: f64,
     /// The symbols sent; empty for kinds without a constellation.
     pub syms: Vec<C>,
+    /// For keyed tones: the modulation without noise, to compare the sound with.
+    pub pure: Vec<C>,
     /// The message on the same time axis as `iq`, about ±1.
     pub msg: Vec<f64>,
     /// First sample of the oscilloscope window, and its automatic length in seconds.
     pub t0: usize,
     pub span: f64,
+}
+
+/// Morse elements of PARIS with the word space: 50 units, 1 for key down.
+fn paris() -> Vec<f64> {
+    let mut v = vec![];
+    for letter in [".--.", ".-", ".-.", "..", "..."] {
+        for e in letter.bytes() {
+            v.extend(std::iter::repeat_n(1.0, if e == b'-' { 3 } else { 1 }));
+            v.push(0.0);
+        }
+        v.extend([0.0; 2]);
+    }
+    v.extend([0.0; 4]);
+    v
+}
+
+/// The text in Baudot code, in half bits: start bit, five data bits, one and a half stop bits.
+fn baudot(text: &str) -> Vec<f64> {
+    const CODES: [u8; 26] =
+        [3, 25, 14, 9, 1, 13, 26, 20, 6, 11, 15, 18, 28, 12, 24, 22, 23, 10, 5, 16, 7, 30, 19, 29, 21, 17];
+    let mut v = vec![];
+    for b in text.bytes() {
+        let c = if b == b' ' { 4 } else { CODES[usize::from(b - b'A')] };
+        v.extend([-1.0; 2]);
+        (0..5).for_each(|i| v.extend([if c >> i & 1 == 1 { 1.0 } else { -1.0 }; 2]));
+        v.extend([1.0; 3]);
+    }
+    v
+}
+
+/// A phase that follows `f` (Hz), bent slightly so that the frame closes on itself.
+fn fm(f: &[f64], fs: f64) -> Vec<C> {
+    let mut p = 0.0;
+    let ph: Vec<f64> = f
+        .iter()
+        .map(|v| {
+            p += TAU * v / fs;
+            p
+        })
+        .collect();
+    let fix = (p - TAU * (p / TAU).round()) / f.len() as f64;
+    ph.iter().enumerate().map(|(i, p)| C::from_polar(1.0, p - fix * i as f64)).collect()
+}
+
+/// Circular moving average over `n` samples.
+fn smooth(x: &[f64], n: usize) -> Vec<f64> {
+    let n = n.max(1);
+    let at = |i: usize| x[i % x.len()];
+    let mut sum: f64 = (0..n).map(|j| at(x.len() + j - n / 2)).sum();
+    (0..x.len())
+        .map(|i| {
+            let v = sum / n as f64;
+            sum += at(x.len() + i + n - n / 2) - at(x.len() + i - n / 2);
+            v
+        })
+        .collect()
 }
 
 /// Symbols repeated at the start of every frame, so that the oscilloscope picture stands still.
@@ -212,6 +343,23 @@ pub const OFDM_CP: usize = 16;
 pub const OFDM_HALF: i32 = 36;
 
 impl Source {
+    /// Brings values from a file into the range of their sliders.
+    pub fn tidy(&mut self) {
+        let d = Source::default();
+        let fix = |v: &mut f64, def: f64, min: f64, max: f64| *v = if v.is_finite() { v.clamp(min, max) } else { def };
+        fix(&mut self.fc_mhz, d.fc_mhz, 1.0, 2500.0);
+        fix(&mut self.dbm, d.dbm, -130.0, 10.0);
+        fix(&mut self.iq_pct, d.iq_pct, 0.0, 20.0);
+        fix(&mut self.tone_khz, d.tone_khz, 0.3, 3.0);
+        fix(&mut self.depth_pct, d.depth_pct, 0.0, 120.0);
+        fix(&mut self.dev_khz, d.dev_khz, 0.0, 10.0);
+        fix(&mut self.rate_khz, d.rate_khz, 25.0, 1000.0);
+        fix(&mut self.spacing_khz, d.spacing_khz, 1.0, 200.0);
+        fix(&mut self.wpm, d.wpm, 5.0, 60.0);
+        fix(&mut self.rise_ms, d.rise_ms, 0.0, 20.0);
+        fix(&mut self.shift_hz, d.shift_hz, 85.0, 850.0);
+    }
+
     /// Modulation of unit power (unit carrier for AM, unit tones for two-tone).
     fn unit(&self, d: &mut Dsp) -> Signal {
         let mut pat = Rng::new(0xC0FFEE);
@@ -324,20 +472,55 @@ impl Source {
                     p += TAU * ((v + (i % 512) as f64 / 512.0).fract() - 0.5) / 4.0;
                 }
             }
-            Kind::Bpsk | Kind::Qpsk | Kind::Qam16 | Kind::Qam64 => {
+            Kind::Morse => {
+                // one word fills the frame: 50 units of 1.2 s / wpm
+                s.fs = n / (50.0 * 1.2 / self.wpm);
+                (s.bw, s.span) = (8.0 * self.wpm, 50.0 * 1.2 / self.wpm * 0.999);
+                let key = paris();
+                let x: Vec<f64> = (0..N).map(|i| key[i * 50 / N]).collect();
+                // twice over half the time rounds the corners
+                let half = (self.rise_ms * 5e-4 * s.fs).round() as usize;
+                s.msg = smooth(&smooth(&x, half), half);
+                s.iq = s.msg.iter().map(|v| C::new(*v, 0.0)).collect();
+                s.pure = s.iq.clone();
+            }
+            Kind::Rtty => {
+                s.fs = 45.45 * 64.0;
+                (s.bw, s.span) = (self.shift_hz + 100.0, 0.5);
+                let mut bits = baudot("CQ CQ TEST RYRYRYRYRYRYRYRYRYRYRYRY");
+                bits.resize(N / 32 + 1, 1.0);
+                s.msg = (0..N).map(|i| bits[i / 32]).collect();
+                let f: Vec<f64> = smooth(&s.msg, 8).iter().map(|v| v * self.shift_hz / 2.0).collect();
+                s.iq = fm(&f, s.fs);
+                s.pure = s.iq.clone();
+            }
+            Kind::Ft8 => {
+                // 79 symbols of 0.16 s, 200 samples each; silence fills the frame
+                const LEN: usize = 200;
+                (s.fs, s.bw, s.span) = (LEN as f64 / 0.16, 56.0, 79.0 * 0.16);
+                let mut tones: Vec<f64> = (0..79).map(|_| pat.below(8) as f64).collect();
+                for o in [0, 36, 72] {
+                    tones[o..o + 7].copy_from_slice(&[3.0, 1.0, 4.0, 0.0, 6.0, 5.0, 2.0]);
+                }
+                let at = |i: usize| (i / LEN).min(78);
+                let x: Vec<f64> = (0..N).map(|i| tones[at(i)] - 3.5).collect();
+                s.msg = x.iter().map(|v| v / 3.5).collect();
+                let f: Vec<f64> = smooth(&smooth(&x, 70), 70).iter().map(|v| v * 6.25).collect();
+                s.iq = fm(&f, s.fs);
+                let on = 79 * LEN;
+                for (i, z) in s.iq.iter_mut().enumerate() {
+                    let edge = (i as f64 / 25.0).min((on as f64 - i as f64) / 25.0).clamp(0.0, 1.0);
+                    *z *= 0.5 - 0.5 * (PI * edge).cos();
+                }
+                s.pure = s.iq.clone();
+            }
+            Kind::Bpsk | Kind::Qpsk | Kind::Qam16 | Kind::Qam64 | Kind::Psk8 | Kind::Apsk16 => {
                 (s.fs, s.bw, s.t0, s.span) = (8.0 * rs, (1.0 + ALPHA) * rs, 64, 20.0 / rs);
-                let l = self.kind.levels();
-                // levels ±1, ±3 … on each axis; q brings the mean power to one
-                let q = if l == 1 { 1.0 } else { (2.0 * ((l * l) as f64 - 1.0) / 3.0).sqrt() };
-                let top = if l == 1 { 1.0 } else { (l - 1) as f64 / q };
+                let points = self.kind.points();
+                let top = points.iter().map(|z| z.re).fold(0.0, f64::max);
                 for i in 0..N / 8 {
                     let r = if i < FIXED { &mut pat } else { &mut d.rng };
-                    let z = if l == 1 {
-                        C::new(r.sign(), 0.0)
-                    } else {
-                        let mut axis = || (2 * r.below(l) + 1) as f64 - l as f64;
-                        C::new(axis(), axis()) / q
-                    };
+                    let z = points[r.below(points.len())];
                     s.iq[i * 8] = z;
                     s.syms.push(z);
                     // the filter peaks in the middle of the symbol

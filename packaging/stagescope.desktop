@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=StageScope
+Comment=RF signals through a virtual measurement chain
+Exec=stagescope
+Icon=stagescope
+Terminal=false
+Categories=Education;Science;HamRadio;

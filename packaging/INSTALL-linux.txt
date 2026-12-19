@@ -1,0 +1,14 @@
+StageScope for Linux
+
+Built on Ubuntu 22.04: runs on glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+,
+Mint 21+, Fedora 36+). Needs a normal desktop with Vulkan or OpenGL and ALSA
+(libasound.so.2, package libasound2 or alsa-lib).
+
+Run ./stagescope from this folder.
+
+To have StageScope in the menu:
+
+  mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps
+  cp stagescope ~/.local/bin/
+  cp stagescope.png ~/.local/share/icons/hicolor/256x256/apps/
+  cp stagescope.desktop ~/.local/share/applications/

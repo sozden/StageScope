@@ -4,6 +4,7 @@
 //! its power in mW (50 Ω). Every frame holds `N` samples and is treated as circular.
 
 pub mod chain;
+pub mod demod;
 pub mod dsp;
 pub mod lang;
 pub mod measure;

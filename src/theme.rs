@@ -20,7 +20,7 @@ pub const GRID: Color32 = hex(0xe4e4df);
 pub const RED: Color32 = hex(0xcf2418);
 /// The comparison trace: modulator output.
 pub const REF: Color32 = hex(0x8f8f89);
-/// The Q channel on the oscilloscope.
+/// The Q channel on the oscilloscope, and noise in the level view.
 pub const BLUE: Color32 = hex(0x1f6fb2);
 
 pub fn text(size: f32) -> FontId {

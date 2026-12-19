@@ -2,7 +2,7 @@
 
 use std::f64::consts::TAU;
 
-use crate::chain::{Frame, Node, What, Zone, saturate};
+use crate::chain::{Block, Digital, Frame, Node, Type, What, Zone, run, saturate};
 use crate::dsp::Dsp;
 use crate::signal::{Kind, OFDM_CP, OFDM_HALF, OFDM_N, Source, shape};
 use crate::{C, N, db, kt, lin};
@@ -11,7 +11,7 @@ use crate::{C, N, db, kt, lin};
 pub const SA_NF: f64 = 24.0;
 pub const SA_IP3: f64 = 30.0;
 
-fn front_end(nd: &Node, fs: f64, d: &mut Dsp) -> Vec<C> {
+pub(crate) fn front_end(nd: &Node, fs: f64, d: &mut Dsp) -> Vec<C> {
     let mut x = nd.iq.to_vec();
     d.add_noise(&mut x, kt() * fs * (lin(SA_NF) - 1.0));
     saturate(&mut x, 0.0, SA_IP3);
@@ -39,6 +39,19 @@ pub fn spectrum(nd: &Node, fs: f64, nfft: usize, d: &mut Dsp) -> Vec<f64> {
     let q = 1.0 / (f64::from(count) * w.sum * w.sum);
     out.iter_mut().for_each(|v| *v *= q);
     out
+}
+
+/// One row of a waterfall: `len` samples starting at `at`, drawn out to `nfft` points.
+pub fn row(nd: &Node, at: usize, len: usize, nfft: usize, fs: f64, d: &mut Dsp) -> Vec<f64> {
+    let w = d.window(len);
+    let noise = (kt() * fs * (lin(SA_NF) - 1.0) / 2.0).sqrt();
+    let mut b = vec![C::ZERO; nfft];
+    for (i, z) in b.iter_mut().take(len).enumerate() {
+        *z = (nd.iq[(at + i) % N] + d.rng.gauss() * noise) * w.w[i];
+    }
+    d.fft(&mut b);
+    b.rotate_right(nfft / 2);
+    b.iter().map(|z| z.norm_sqr() / (w.sum * w.sum)).collect()
 }
 
 /// Total power in mW of a band `bw` wide, `c` Hz from the centre.
@@ -113,6 +126,16 @@ pub fn symbols(src: &Source, fr: &Frame, nd: &Node, d: &mut Dsp) -> Option<Symbo
         shape(d, &mut x, sig.fs, src.rate_khz * 1e3, 1.0);
         z.extend(x.iter().step_by(8));
     }
+    if src.kind == Kind::Ofdm {
+        // a receiver corrects every subcarrier on its own, which is what makes OFDM stand echoes
+        let m = 2 * OFDM_HALF as usize;
+        for k in 0..m {
+            let pairs = || (k..z.len().min(sig.syms.len())).step_by(m);
+            let e: f64 = pairs().map(|i| sig.syms[i].norm_sqr()).sum();
+            let h: C = pairs().map(|i| z[i] * sig.syms[i].conj()).sum::<C>() / e;
+            pairs().for_each(|i| z[i] /= h);
+        }
+    }
     let e: f64 = sig.syms.iter().map(|s| s.norm_sqr()).sum();
     let h: C = z.iter().zip(&sig.syms).map(|(a, s)| a * s.conj()).sum::<C>() / e;
     let pts: Vec<C> = z.iter().map(|a| a / h).collect();
@@ -132,11 +155,16 @@ pub struct Scope<'a> {
     fs: f64,
     t0: usize,
     pub f_hz: f64,
+    adc: Option<Digital>,
+    /// Smaller than one step of the converter: only noise carries it across.
+    faint: bool,
 }
 
 impl<'a> Scope<'a> {
     pub fn new(fr: &'a Frame, nd: &'a Node) -> Self {
-        Scope { iq: &nd.iq, zones: &nd.zones, fs: fr.sig.fs, t0: fr.sig.t0, f_hz: nd.f_mhz * 1e6 }
+        let top = || nd.iq.iter().map(|z| z.norm_sqr()).fold(0.0, f64::max).sqrt();
+        let faint = nd.adc.is_some_and(|a| top() < a.step);
+        Scope { iq: &nd.iq, zones: &nd.zones, fs: fr.sig.fs, t0: fr.sig.t0, f_hz: nd.f_mhz * 1e6, adc: nd.adc, faint }
     }
 
     /// The longest window the record allows, s.
@@ -171,8 +199,17 @@ impl<'a> Scope<'a> {
         self.envelope(t).norm() + other.map(|z| self.sample(&z.iq, t).norm()).sum::<f64>()
     }
 
-    /// The actual voltage at time `t`, carriers included.
+    /// The actual voltage at time `t`, carriers included; behind a converter, its steps.
     pub fn rf(&self, t: f64) -> f64 {
+        let Some(a) = self.adc else { return self.analog(t) };
+        let k = (t * a.rate_hz + 1e-6).floor();
+        let (step, max) = (volts(a.step), volts(a.max));
+        // any fixed scatter will do, as long as it stays put while the picture is drawn
+        let dither = if self.faint { ((k * 12.9898).sin() * 43758.5453).rem_euclid(1.0) - 0.5 } else { 0.0 };
+        ((self.analog(k / a.rate_hz) / step + dither).round() * step).clamp(-max, max)
+    }
+
+    fn analog(&self, t: f64) -> f64 {
         let wave = |iq: &[C], f: f64| (self.sample(iq, t) * C::from_polar(1.0, TAU * (f * t).fract())).re;
         wave(self.iq, self.f_hz) + self.zones.iter().map(|z| wave(&z.iq, z.f_mhz * 1e6)).sum::<f64>()
     }
@@ -182,4 +219,65 @@ impl<'a> Scope<'a> {
         let last = (span * self.fs).ceil() as usize + 1;
         (0..=last.min(N - 1 - self.t0)).map(|i| self.outline(i as f64 / self.fs)).fold(0.0, f64::max)
     }
+}
+
+/// One step of a power sweep, all in dBm.
+#[derive(Clone, Copy)]
+pub struct Sweep {
+    pub input: f64,
+    /// Output with a single tone.
+    pub out: f64,
+    /// Each tone of a pair, and the IM3 product next to it.
+    pub tone: f64,
+    pub im3: f64,
+}
+
+/// Measures the equipment alone: added signals, echoes and Doppler shift are left out.
+pub fn sweep_step(src: &Source, chain: &[Block], dbm: f64, d: &mut Dsp) -> Sweep {
+    let mut chain: Vec<Block> = chain.to_vec();
+    chain.retain(|b| !matches!(b.ty, Type::Interferer | Type::Far | Type::Echo));
+    chain.iter_mut().filter(|b| b.ty == Type::Path).for_each(|b| b.p[2] = 0.0);
+    let mut level = |kind: Kind, bins: &[i32]| -> Vec<f64> {
+        let s = Source { kind, dbm, fc_mhz: src.fc_mhz, ..Default::default() };
+        let fr = run(&s, &chain, d);
+        let nd = &fr.nodes[chain.len()];
+        let mut x = nd.iq.to_vec();
+        d.fft(&mut x);
+        let p = |k: i32| x[k.rem_euclid(N as i32) as usize].norm_sqr() / (N as f64).powi(2);
+        bins.iter().map(|k| db((-2..=2).map(|j| p(k + j)).sum())).collect()
+    };
+    let out = level(Kind::Cw, &[0])[0];
+    // the two tones lie N/32 bins from the centre, the products three times as far
+    let k = N as i32 / 32;
+    let v = level(Kind::TwoTone, &[k, 3 * k]);
+    Sweep { input: dbm, out, tone: v[0], im3: v[1] }
+}
+
+/// What a finished sweep says about the chain.
+pub struct Linearity {
+    pub gain: f64,
+    /// Input level where the gain has dropped by 1 dB.
+    pub p1db: Option<f64>,
+    /// Input level where tone and IM3 would meet.
+    pub iip3: Option<f64>,
+}
+
+pub fn linearity(v: &[Sweep]) -> Linearity {
+    let gain = |s: &Sweep| s.out - s.input;
+    // noise lifts the weakest levels and compression lowers the strongest
+    let mut g: Vec<f64> = v.iter().take(v.len() / 2).map(gain).collect();
+    g.sort_by(f64::total_cmp);
+    let small = g.get(g.len() / 2).copied().unwrap_or(0.0);
+    let p1db = v.windows(2).find(|w| gain(&w[1]) < small - 1.0 && gain(&w[0]) >= small - 1.0).map(|w| {
+        let (a, b) = (gain(&w[0]) - small, gain(&w[1]) - small);
+        w[0].input + (w[1].input - w[0].input) * (a + 1.0) / (a - b)
+    });
+    // where the product grows three times as fast as the tones, and noise is far below
+    let clean = v.windows(3).filter(|w| {
+        let slope = (w[2].im3 - w[0].im3) / (w[2].input - w[0].input);
+        (slope - 3.0).abs() < 0.15 && w[1].tone - w[1].im3 > 35.0
+    });
+    let iip3 = clean.map(|w| w[1].input + (w[1].tone - w[1].im3) / 2.0).collect::<Vec<_>>();
+    let iip3 = (!iip3.is_empty()).then(|| iip3.iter().sum::<f64>() / iip3.len() as f64);
+    Linearity { gain: small, p1db, iip3 }
 }

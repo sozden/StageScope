@@ -1,13 +1,13 @@
 //! The equipment in the measurement chain.
 
-use std::f64::consts::{SQRT_2, TAU};
+use std::f64::consts::{FRAC_2_PI, SQRT_2, TAU};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::{Dsp, signed};
 use crate::lang::t;
-use crate::measure::SA_NF;
+use crate::measure::{SA_IP3, SA_NF};
 use crate::signal::{Signal, Source};
 use crate::{C, N, db, kt, lin};
 
@@ -22,9 +22,13 @@ pub enum Type {
     Mixer,
     Interferer,
     Far,
+    Adc,
+    Path,
+    Echo,
 }
 
-/// An adjustable value. Unit `×bw` is a multiple of the channel width, `×f` of the signal frequency.
+/// An adjustable value. Unit `×bw` is a multiple of the channel width, `×f` of the signal
+/// frequency, `÷bw` of the time one over the channel width.
 pub struct Param {
     name: (&'static str, &'static str),
     pub def: f64,
@@ -37,6 +41,11 @@ pub struct Param {
 impl Param {
     pub fn name(&self) -> &'static str {
         t(self.name.0, self.name.1)
+    }
+
+    /// Covers so many decades that a slider has to be logarithmic.
+    pub fn wide(&self) -> bool {
+        self.min > 0.0 && self.max / self.min > 1e4
     }
 }
 
@@ -83,12 +92,27 @@ const INTERFERER: [Param; 2] = [
     p("Offset", "Uzaklık", 1.6, 0.8, 2.3, 0.1, "×bw"),
 ];
 const FAR: [Param; 2] = [
-    p("Frequency", "Frekans", 415.1, 1.0, 5000.0, 0.1, "MHz"),
+    p("Frequency", "Frekans", 415.1, 1.0, 5000.0, 0.001, "MHz"),
     p("Power", "Güç", -30.0, -110.0, 10.0, 1.0, "dBm"),
+];
+const ADC: [Param; 3] = [
+    p("Resolution", "Çözünürlük", 8.0, 2.0, 16.0, 1.0, "bit"),
+    p("Sample rate", "Örnekleme hızı", 100.0, 1.0, 1000.0, 0.1, "MS/s"),
+    p("Full scale", "Tam skala", 10.0, -30.0, 20.0, 1.0, "dBm"),
+];
+const PATH: [Param; 3] = [
+    p("Distance", "Uzaklık", 10.0, 0.001, 400000.0, 0.0, "km"),
+    p("Both antennas", "İki anten", 4.0, -20.0, 80.0, 1.0, "dBi"),
+    p("Doppler shift", "Doppler kayması", 0.0, -10000.0, 10000.0, 10.0, "Hz"),
+];
+const ECHO: [Param; 3] = [
+    p("Delay", "Gecikme", 2.0, 0.0, 10.0, 0.1, "÷bw"),
+    p("Echo level", "Yansıma seviyesi", -3.0, -40.0, 0.0, 1.0, "dB"),
+    p("Fading", "Sönümleme", 0.2, 0.0, 5.0, 0.1, "Hz"),
 ];
 
 impl Type {
-    pub const ALL: [Type; 9] = [
+    pub const ALL: [Type; 12] = [
         Type::Lna,
         Type::Pa,
         Type::Att,
@@ -98,6 +122,9 @@ impl Type {
         Type::Mixer,
         Type::Interferer,
         Type::Far,
+        Type::Path,
+        Type::Echo,
+        Type::Adc,
     ];
 
     pub fn name(self) -> &'static str {
@@ -111,6 +138,9 @@ impl Type {
             Type::Mixer => t("Mixer", "Karıştırıcı"),
             Type::Interferer => t("Nearby signal", "Yakın parazit"),
             Type::Far => t("Distant signal", "Uzak sinyal"),
+            Type::Adc => "ADC",
+            Type::Path => t("Radio path", "Telsiz yolu"),
+            Type::Echo => t("Echo", "Yansıma"),
         }
     }
 
@@ -125,6 +155,9 @@ impl Type {
             Type::Mixer => &MIXER,
             Type::Interferer => &INTERFERER,
             Type::Far => &FAR,
+            Type::Adc => &ADC,
+            Type::Path => &PATH,
+            Type::Echo => &ECHO,
         }
     }
 }
@@ -185,6 +218,15 @@ pub struct Zone {
     pub iq: Arc<Vec<C>>,
 }
 
+/// Samples as the converter puts them out.
+#[derive(Clone, Copy)]
+pub struct Digital {
+    pub rate_hz: f64,
+    /// One step, and the largest value, in √mW.
+    pub step: f64,
+    pub max: f64,
+}
+
 /// The signal at one point of the chain.
 #[derive(Clone)]
 pub struct Node {
@@ -192,10 +234,14 @@ pub struct Node {
     pub f_mhz: f64,
     /// A mixer has turned the band around.
     pub inv: bool,
-    /// The stage in front of this point is past its 1 dB compression point.
+    /// The stage in front of this point is past its 1 dB compression point, or clips.
     pub over: bool,
     /// Harmonics, mixer products and distant signals, strongest first.
     pub zones: Vec<Zone>,
+    /// What the load on the stage in front of this point leaves of its power gain for noise.
+    pub squeeze: f64,
+    /// Set right behind a converter.
+    pub adc: Option<Digital>,
 }
 
 fn mean(x: &[C]) -> f64 {
@@ -247,6 +293,13 @@ impl Block {
         Block { id, ty, on: true, p: v }
     }
 
+    /// Brings values from a file into the range of their sliders.
+    pub fn tidy(&mut self) {
+        for (v, p) in self.p.iter_mut().zip(self.ty.params()) {
+            *v = if v.is_finite() { v.clamp(p.min, p.max) } else { p.def };
+        }
+    }
+
     /// Loss at `f` MHz while the chain is tuned to `f0`; amplifiers and sources have none.
     fn loss(&self, f: f64, f0: f64, bw: f64) -> f64 {
         match self.ty {
@@ -257,6 +310,8 @@ impl Block {
             Type::Bpf => self.p[1] + db(1.0 + (2e6 * (f - f0) / (self.p[0] * bw)).powi(8)).min(70.0),
             Type::Lpf => self.p[1] + db(1.0 + (f / (self.p[0] * f0)).powf(2.0 * self.p[2])).min(80.0),
             Type::Mixer => self.p[1],
+            // free space between the antennas; they cannot hand over more than was sent
+            Type::Path => (32.45 + 20.0 * (f.max(1e-3) * self.p[0]).log10() - self.p[1]).max(0.0),
             _ => 0.0,
         }
     }
@@ -264,6 +319,7 @@ impl Block {
     pub fn spec(&self, f_mhz: f64) -> Spec {
         match self.ty {
             Type::Lna | Type::Pa => Spec { gain: self.p[0], nf: self.p[1], iip3: Some(self.p[2]) },
+            Type::Adc => Spec { gain: 0.0, nf: db(1.0 + self.step_noise() / kt()), iip3: None },
             _ => {
                 let l = self.loss(f_mhz, f_mhz, 1.0);
                 Spec { gain: -l, nf: l, iip3: None }
@@ -271,10 +327,35 @@ impl Block {
         }
     }
 
+    /// Quantisation noise of the converter, mW/Hz: 6.02 dB less per bit, spread up to half the sample rate.
+    fn step_noise(&self) -> f64 {
+        lin(self.p[2]) * 2.0 / 3.0 * 4f64.powf(-self.p[0]) / (self.p[1] * 5e5)
+    }
+
+    /// The input level this stage cannot take, dBm: 1 dB compression or full scale.
+    pub fn limit(&self) -> Option<f64> {
+        match self.ty {
+            Type::Lna | Type::Pa => Some(self.p[2] - P1_BELOW_IP3),
+            Type::Adc => Some(self.p[2]),
+            _ => None,
+        }
+    }
+
+    /// Where a signal at `f` MHz comes out.
+    pub fn moves_to(&self, f: f64) -> f64 {
+        match self.ty {
+            Type::Mixer => (self.p[0] - f).abs(),
+            Type::Adc => (f - (f / self.p[1]).round() * self.p[1]).abs(),
+            _ => f,
+        }
+    }
+
     fn apply(&self, nd: &mut Node, sig: &Signal, d: &mut Dsp) {
         let (n, fs, f0) = (N as f64, sig.fs, nd.f_mhz);
         let spec = self.spec(f0);
         nd.over = false;
+        nd.squeeze = 1.0;
+        nd.adc = None;
         match self.ty {
             Type::Interferer => {
                 let k = ((sig.ctr + self.p[1] * sig.bw).min(0.39 * fs) * n / fs).round();
@@ -290,6 +371,14 @@ impl Block {
             }
             Type::Lna | Type::Pa => {
                 self.amplify(nd, &spec, fs, d);
+                return;
+            }
+            Type::Adc => {
+                self.digitise(nd, fs, d);
+                return;
+            }
+            Type::Echo => {
+                self.echo(nd, sig, d);
                 return;
             }
             _ => {}
@@ -318,6 +407,22 @@ impl Block {
         if self.ty == Type::Mixer {
             self.convert(nd, fs, d);
         }
+        if self.ty == Type::Path && self.p[2] != 0.0 {
+            // what moves out of the band is gone; noise comes in from the other side
+            let x = Arc::make_mut(&mut nd.iq);
+            let k = (self.p[2] * n / fs).round() as i64;
+            let q = (kt() * fs * n / 2.0).sqrt();
+            d.fft(x);
+            let half = N as i64 / 2;
+            let y = (0..N as i64).map(|i| {
+                let from = if i < half { i } else { i - N as i64 } - k;
+                let inside = (-half..half).contains(&from);
+                if inside { x[from.rem_euclid(N as i64) as usize] } else { d.rng.gauss() * q }
+            });
+            let y: Vec<C> = y.collect();
+            x.copy_from_slice(&y);
+            d.ifft(x);
+        }
         nd.tidy();
     }
 
@@ -334,21 +439,99 @@ impl Block {
         }
         let total = mean(x) + press.iter().sum::<f64>() / 2.0 / N as f64;
         nd.over = db(total) > iip3 - P1_BELOW_IP3;
+        let mut kept = 0.0;
         let (mut h2, mut h3) = (Vec::with_capacity(N), Vec::with_capacity(N));
         for (z, p) in x.iter_mut().zip(&mut press) {
-            let s = 1.0 / (1.0 + (z.norm_sqr() + *p) * 2.0 / ip3).sqrt();
+            let load = (z.norm_sqr() + *p) * 2.0 / ip3;
+            let s = 1.0 / (1.0 + load).sqrt();
+            // a strong signal in the channel also mirrors part of the noise to its other side
+            let m = z.norm_sqr() / ip3 / (1.0 + load);
+            kept += s * s * ((1.0 - m).powi(2) + m * m);
             let v = *z * s;
             *z = v * g;
             *p = s * g;
             h2.push(v * v * (g / (2.0 * ip2.sqrt())));
             h3.push(v * v * v * (-g / (3.0 * ip3)));
         }
+        nd.squeeze = kept / N as f64;
         for z in &mut nd.zones {
             Arc::make_mut(&mut z.iq).iter_mut().zip(&press).for_each(|(e, s)| *e *= *s);
         }
         nd.put(What::Second, 2.0 * nd.f_mhz, h2, fs);
         nd.put(What::Third, 3.0 * nd.f_mhz, h3, fs);
         nd.tidy();
+    }
+
+    /// A second, later copy of everything. Its phase turns with time, so the notches wander.
+    fn echo(&self, nd: &mut Node, sig: &Signal, d: &mut Dsp) {
+        let (tau, a) = (self.p[0] / sig.bw, lin(self.p[1]).sqrt());
+        let turn = TAU * (self.p[2] * d.time).fract();
+        // frequencies count from the carrier, whose own phase is part of `turn`
+        let h = |f: f64| C::ONE + C::from_polar(a, turn - TAU * (f * tau).fract());
+        let x = Arc::make_mut(&mut nd.iq);
+        d.fft(x);
+        for (k, z) in x.iter_mut().enumerate() {
+            let f = signed(k) * sig.fs / N as f64;
+            *z *= h(if nd.inv { -f } else { f });
+        }
+        d.ifft(x);
+        for z in &mut nd.zones {
+            let g = h((z.f_mhz - nd.f_mhz) * 1e6);
+            Arc::make_mut(&mut z.iq).iter_mut().for_each(|v| *v *= g);
+        }
+    }
+
+    /// Clipping, sampling and rounding. Rounding is treated as white noise.
+    fn digitise(&self, nd: &mut Node, fs: f64, d: &mut Dsp) {
+        let (rate, full) = (self.p[1], lin(self.p[2]));
+        let mut all: Vec<f64> = nd.iq.iter().map(|z| z.norm_sqr()).collect();
+        for z in &nd.zones {
+            all.iter_mut().zip(z.iq.iter()).for_each(|(p, e)| *p += 2.0 * e.norm_sqr());
+        }
+        nd.over = all.iter().filter(|p| **p > full).count() > N / 1000;
+        // what is left of the fundamental when a sine is cut off at full scale
+        for p in &mut all {
+            let r = (full / *p).sqrt();
+            *p = if r < 1.0 { FRAC_2_PI * (r.asin() + r * (1.0 - r * r).sqrt()) } else { 1.0 };
+        }
+        nd.squeeze = all.iter().map(|s| s * s).sum::<f64>() / N as f64;
+        let old = std::mem::take(&mut nd.zones);
+        let cut = |iq: &[C]| -> Vec<C> { iq.iter().zip(&all).map(|(z, s)| z * s).collect() };
+        // a signal below the nearest multiple of the sample rate comes out reversed
+        let fold = |f: f64, iq: &[C]| {
+            let iq = cut(iq);
+            if f < (f / rate).round() * rate { iq.iter().map(|z| z.conj()).collect() } else { iq }
+        };
+        let f = nd.f_mhz;
+        if f < (f / rate).round() * rate {
+            nd.inv = !nd.inv;
+        }
+        let x = fold(f, &nd.iq);
+        nd.f_mhz = self.moves_to(f);
+        // sampled spectra repeat; the copies that reach into this band add up here
+        let mut sum = x.clone();
+        let reach = (0.5 * fs / 1e6 / rate + 2.0 * nd.f_mhz / rate).ceil() as i32;
+        for m in -reach..=reach {
+            let m = f64::from(m) * rate;
+            for (off, mirror) in [(m, false), (m - 2.0 * nd.f_mhz, true)] {
+                if (m == 0.0 && !mirror) || off.abs() * 1e6 >= 0.45 * fs {
+                    continue;
+                }
+                let k = (off * 1e6 * N as f64 / fs).round();
+                for (i, (s, z)) in sum.iter_mut().zip(&x).enumerate() {
+                    let z = if mirror { z.conj() } else { *z };
+                    *s += z * C::from_polar(1.0, TAU * (k * i as f64 / N as f64).fract());
+                }
+            }
+        }
+        d.add_noise(&mut sum, self.step_noise() * fs);
+        nd.iq = Arc::new(sum);
+        for z in old {
+            nd.put(z.what, self.moves_to(z.f_mhz), fold(z.f_mhz, &z.iq), fs);
+        }
+        nd.tidy();
+        let max = full.sqrt();
+        nd.adc = Some(Digital { rate_hz: rate * 1e6, step: 2.0 * max / 2f64.powf(self.p[0]), max });
     }
 
     /// Frequency conversion; the conversion loss has been applied already.
@@ -402,10 +585,11 @@ pub struct Frame {
 pub fn run(src: &Source, chain: &[Block], d: &mut Dsp) -> Frame {
     let mut sig = src.generate(d);
     let iq = Arc::new(std::mem::take(&mut sig.iq));
-    let mut nodes = vec![Node { iq, f_mhz: src.fc_mhz, inv: false, over: false, zones: vec![] }];
+    let mut nodes = vec![Node { iq, f_mhz: src.fc_mhz, inv: false, over: false, zones: vec![], squeeze: 1.0, adc: None }];
     for b in chain {
         let mut nd = nodes[nodes.len() - 1].clone();
         nd.over = false;
+        nd.squeeze = 1.0;
         if b.on {
             b.apply(&mut nd, &sig, d);
         }
@@ -428,9 +612,48 @@ pub fn plan(src: &Source, chain: &[Block]) -> Plan {
         let s = b.spec(f_mhz);
         f += (lin(s.nf) - 1.0) / lin(gain);
         gain += s.gain;
-        if b.ty == Type::Mixer {
-            f_mhz = (b.p[0] - f_mhz).abs();
-        }
+        f_mhz = b.moves_to(f_mhz);
     }
     Plan { gain, nf: db(f + (lin(SA_NF) - 1.0) / lin(gain)) }
+}
+
+/// Levels within the channel width at one point of the chain.
+#[derive(Clone, Copy)]
+pub struct Level {
+    /// Powers in mW.
+    pub signal: f64,
+    pub noise: f64,
+    /// Everything present, in the channel or not.
+    pub total: f64,
+    /// Where the output of this stage stops growing, dBm.
+    pub limit: Option<f64>,
+}
+
+/// One entry for every point of the chain, and one for the analyser with its own noise.
+pub fn levels(chain: &[Block], fr: &Frame, d: &mut Dsp) -> Vec<Level> {
+    let (bw, fs) = (fr.sig.bw, fr.sig.fs);
+    let (mut gain, mut f) = (0.0, 1.0);
+    let mut out = vec![];
+    for (i, nd) in fr.nodes.iter().enumerate() {
+        let mut limit = None;
+        if let Some(b) = i.checked_sub(1).and_then(|i| chain.get(i)).filter(|b| b.on) {
+            let s = b.spec(fr.nodes[i - 1].f_mhz);
+            f += (lin(s.nf) - 1.0) / lin(gain);
+            gain += s.gain + db(nd.squeeze);
+            limit = b.limit().map(|l| l + s.gain - if b.ty == Type::Adc { 0.0 } else { 1.0 });
+        }
+        let noise = kt() * bw * f * lin(gain);
+        let mut x = nd.iq.to_vec();
+        d.fft(&mut x);
+        let c = if nd.inv { -fr.sig.ctr } else { fr.sig.ctr };
+        let inside = |k: usize| (signed(k) * fs / N as f64 - c).abs() <= bw / 2.0;
+        let sum: f64 = x.iter().enumerate().filter(|(k, _)| inside(*k)).map(|(_, z)| z.norm_sqr()).sum();
+        let signal = sum / (N as f64).powi(2) - noise;
+        out.push(Level { signal, noise, total: nd.total(), limit });
+    }
+    if let Some(end) = out.last().copied() {
+        let noise = end.noise + kt() * bw * (lin(SA_NF) - 1.0);
+        out.push(Level { noise, limit: Some(SA_IP3 - P1_BELOW_IP3), ..end });
+    }
+    out
 }

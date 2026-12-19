@@ -1,21 +1,27 @@
 //! The window: block diagram on top, experiments and settings left, screens in the middle, readings right.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, ColorImage, ComboBox, Key, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2,
 };
-use stagescope::chain::{Block, Frame, P1_BELOW_IP3, Plan, Type, plan, run};
+use stagescope::chain::{Block, Frame, Level, Node, P1_BELOW_IP3, Plan, Type, levels, plan, run};
+use stagescope::demod::{Audio, demodulate};
 use stagescope::dsp::Dsp;
 use stagescope::lang::{set_turkish, t, turkish};
-use stagescope::measure::{Line, SA_IP3, Scope, Symbols, WIDE_RBW, band, lines, rbw, spectrum, symbols, wide};
+use stagescope::measure::{
+    Line, SA_IP3, Scope, Sweep, Symbols, WIDE_RBW, band, linearity, lines, rbw, row, spectrum, sweep_step, symbols, wide,
+};
 use stagescope::signal::{Kind, Source};
 use stagescope::{C, db, lin, preset};
 
 use serde::{Deserialize, Serialize};
 
-use crate::plot::{self, ScopeAxes, Symbol, Wave};
+use crate::audio::{self, Player};
+use crate::files::{self, Setup, What};
+use crate::plot::{self, Marks, ScopeAxes, Symbol, Wave};
 use crate::theme::{self, DIM, INK, LINE, OFF, PAPER, RED, REF, num, si};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,10 +42,13 @@ enum Thumbs {
 enum Lower {
     Scope,
     Waterfall,
+    Levels,
+    Sweep,
 }
 
 /// What is kept between sessions.
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "shot", allow(dead_code))]
 struct Saved {
     turkish: bool,
     src: Source,
@@ -47,6 +56,15 @@ struct Saved {
     preset: Option<usize>,
     thumbs: Thumbs,
     wide: bool,
+    #[serde(default = "half")]
+    volume: f64,
+    /// Name of the sound output; none is the default one.
+    #[serde(default)]
+    output: Option<String>,
+}
+
+fn half() -> f64 {
+    0.5
 }
 
 /// Running average and peak hold.
@@ -73,6 +91,8 @@ impl Trace {
 }
 
 const WF: [usize; 2] = [512, 160];
+/// Input levels of the power sweep, dBm.
+const SWEEP: (f64, f64, f64) = (-90.0, 20.0, 2.0);
 
 pub struct App {
     src: Source,
@@ -111,8 +131,30 @@ pub struct App {
     syms: Option<Symbols>,
     wf: ColorImage,
     wf_tex: Option<TextureHandle>,
+    /// The frame a slow waterfall is working through, and how far it has come.
+    wf_node: Option<Node>,
+    wf_at: usize,
+    /// Levels drawn white and black, dB.
+    wf_scale: Option<(f64, f64)>,
+    sweep: Vec<Sweep>,
+    /// Where the next screenshot goes.
+    picture: Option<std::path::PathBuf>,
+    /// A message about the last file, and when it disappears.
+    notice: Option<(String, f64)>,
     last: f64,
     stale: bool,
+    /// Markers of the channel view (Hz from the carrier) and of the wideband view (Hz).
+    marks: [Marks; 2],
+    /// The marker under the mouse button.
+    held: Option<usize>,
+    levels: Vec<Level>,
+    sound: Option<Arc<Audio>>,
+    player: Option<Player>,
+    sound_error: Option<String>,
+    volume: f64,
+    output: Option<String>,
+    /// Filled while the list is open.
+    outputs: Vec<String>,
     drag: Option<u64>,
     #[cfg(feature = "shot")]
     shot: u32,
@@ -156,8 +198,23 @@ impl App {
             syms: None,
             wf: ColorImage::filled(WF, PAPER),
             wf_tex: None,
+            wf_node: None,
+            wf_at: 0,
+            wf_scale: None,
+            sweep: vec![],
+            picture: None,
+            notice: None,
             last: 0.0,
             stale: true,
+            marks: [[None; 2]; 2],
+            held: None,
+            levels: vec![],
+            sound: None,
+            player: None,
+            sound_error: None,
+            volume: half(),
+            output: None,
+            outputs: vec![],
             drag: None,
             #[cfg(feature = "shot")]
             shot: 0,
@@ -169,6 +226,7 @@ impl App {
             a.next_id = s.chain.iter().map(|b| b.id).max().unwrap_or(0) + 1;
             a.sel = s.chain.last().map_or(Sel::Modulator, |b| Sel::Block(b.id));
             (a.src, a.chain, a.thumbs, a.wide) = (s.src, s.chain, s.thumbs, s.wide);
+            (a.volume, a.output) = (s.volume, s.output);
             a.preset = s.preset.filter(|i| *i < preset::ALL.len());
         }
         #[cfg(feature = "shot")]
@@ -186,14 +244,17 @@ impl App {
         self.sel = self.chain.last().map_or(Sel::Modulator, |b| Sel::Block(b.id));
         self.probe = usize::MAX;
         self.preset = Some(i);
-        self.zoom = 1.0;
+        // so narrow that its steps only show close up
+        self.zoom = if self.src.kind == Kind::Ft8 { 4.0 } else { 1.0 };
         self.wide = preset::ALL[i].wide;
         self.tdiv = None;
+        self.marks = [[None; 2]; 2];
         self.stale = true;
     }
 
     fn at(&self) -> usize {
-        self.probe.min(self.chain.len())
+        // right after a click the chain can be longer than the frame measured before it
+        self.probe.min(self.chain.len()).min(self.frame.nodes.len() - 1)
     }
 
     fn select(&mut self, s: Sel) {
@@ -251,6 +312,9 @@ impl App {
             self.wide_out = Trace::default();
             self.top = f64::NAN;
             self.vdiv = 0.0;
+            self.levels.clear();
+            self.sweep.clear();
+            (self.wf_at, self.wf_node, self.wf_scale) = (0, None, None);
             self.wf = ColorImage::filled(WF, PAPER);
         }
         self.frame = run(&self.src, &self.chain, &mut self.dsp);
@@ -262,6 +326,19 @@ impl App {
         self.input.add(&q, self.average);
         self.small = self.frame.nodes.iter().map(|n| spectrum(n, fs, 1024, &mut self.dsp)).collect();
         self.syms = symbols(&self.src, &self.frame, &self.frame.nodes[at], &mut self.dsp);
+
+        self.sound = demodulate(&self.src, &self.frame, &self.frame.nodes[at], &mut self.dsp).map(Arc::new);
+        if self.lower == Lower::Levels {
+            let new = levels(&self.chain, &self.frame, &mut self.dsp);
+            if self.levels.len() == new.len() {
+                for (l, n) in self.levels.iter_mut().zip(new) {
+                    l.signal += 0.15 * (n.signal - l.signal);
+                    l.total += 0.15 * (n.total - l.total);
+                }
+            } else {
+                self.levels = new;
+            }
+        }
 
         let mut peak = db(self.out.avg.iter().copied().fold(0.0, f64::max));
         if self.compare && !self.normalise {
@@ -281,12 +358,22 @@ impl App {
         if !(1.4 * self.vdiv..3.95 * self.vdiv).contains(&v) {
             self.vdiv = round_up(v / 3.8);
         }
-        self.waterfall(&p);
+        self.slow_waterfall(&p);
+        if self.lower == Lower::Sweep {
+            let chain = &self.chain[..at];
+            for _ in 0..2 {
+                let x = self.sweep.last().map_or(SWEEP.0, |s| s.input + SWEEP.2);
+                if x <= SWEEP.1 {
+                    self.sweep.push(sweep_step(&self.src, chain, x, &mut self.dsp));
+                }
+            }
+        }
         if self.wide {
             let nd = &self.frame.nodes[at];
             self.lines = lines(nd);
             let far = self.lines.iter().map(|l| l.f_mhz).fold(0.0, f64::max);
-            self.wide_span = (1.14 * far).max(3.4 * nd.f_mhz);
+            // sampled signals have nothing above half the sample rate
+            self.wide_span = nd.adc.map_or((1.14 * far).max(3.4 * nd.f_mhz).max(1e-3), |a| a.rate_hz / 2e6);
             let floor = stagescope::kt() * lin(self.plan.nf + self.plan.gain);
             let v = wide(&self.lines, self.wide_span, floor, &mut self.dsp);
             self.wide_out.add(&v, self.average);
@@ -306,16 +393,43 @@ impl App {
         self.tdiv.map_or(sig.span, |d| d * 10.0).min(sc.max_span())
     }
 
-    fn waterfall(&mut self, p: &[f64]) {
+    /// Long frames fill several rows, so that keying and frequency steps show.
+    fn slow_waterfall(&mut self, p: &[f64]) {
+        let Some((len, hop)) = self.src.kind.rows() else {
+            let (top, range) = (self.top, self.range());
+            return self.waterfall(p, top - 0.95 * range, top - 0.1 * range);
+        };
+        for _ in 0..3 {
+            let now = &self.frame.nodes[self.at()];
+            let nd = self.wf_node.get_or_insert_with(|| now.clone());
+            let v = row(nd, self.wf_at, len, 1024, self.frame.sig.fs, &mut self.dsp);
+            // from just above the noise, or from 60 dB below the signal when there is none
+            let mut s = v.clone();
+            let mid = s.len() / 2;
+            let noise = db(*s.select_nth_unstable_by(mid, f64::total_cmp).1);
+            let peak = db(v.iter().copied().fold(0.0, f64::max)).max(noise + 12.0);
+            let (lo, hi) = self.wf_scale.unwrap_or((noise, peak));
+            let hi = if peak > hi { peak } else { hi + 0.01 * (peak - hi) };
+            let lo = lo + 0.1 * (noise - lo);
+            self.wf_scale = Some((lo, hi));
+            self.waterfall(&v, (lo + 3.0).max(hi - 60.0), hi + 2.0);
+            self.wf_at += hop;
+            if self.wf_at >= stagescope::N {
+                (self.wf_at, self.wf_node) = (0, None);
+            }
+        }
+    }
+
+    /// Adds a row; `white` and `black` are the levels in dB drawn in those colours.
+    fn waterfall(&mut self, p: &[f64], white: f64, black: f64) {
         let [w, h] = WF;
         self.wf.pixels.copy_within(0..w * (h - 1), w);
         let n = p.len() as f64;
-        let (top, range) = (self.top, self.range());
         for i in 0..w {
             let a = |i: usize| ((i as f64 / w as f64 - 0.5) * plot::SPAN / self.zoom + 0.5) * n;
             let (lo, hi) = (a(i) as usize, (a(i + 1) as usize).max(a(i) as usize + 1));
             let m = p[lo..hi.min(p.len())].iter().copied().fold(0.0, f64::max);
-            let v = ((db(m) - top + range * 0.95) / (range * 0.85)).clamp(0.0, 1.0);
+            let v = ((db(m) - white) / (black - white)).clamp(0.0, 1.0);
             self.wf.pixels[i] = heat(v as f32);
         }
     }
@@ -343,6 +457,8 @@ impl eframe::App for App {
             preset: self.preset,
             thumbs: self.thumbs,
             wide: self.wide,
+            volume: self.volume,
+            output: self.output.clone(),
         };
         eframe::set_value(storage, "bench", &s);
     }
@@ -371,10 +487,23 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
+        self.dsp.time = now;
         if self.stale || (self.running && now - self.last > 0.06) {
             self.last = now;
             self.step();
+        }
+        if self.player.as_ref().is_some_and(Player::lost) {
+            self.listen(true);
+        }
+        if let Some(p) = &self.player {
+            p.set(self.sound.clone().filter(|_| self.running), 2.0 * self.volume * self.volume);
         }
         if self.running {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
@@ -387,6 +516,14 @@ impl eframe::App for App {
                 self.running = !self.running;
             }
         }
+        let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
+        if key(Key::O) {
+            self.open(now);
+        }
+        if key(Key::S) {
+            self.save_setup(now);
+        }
+        self.take_picture(ui.ctx(), now);
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, PAPER);
@@ -441,14 +578,99 @@ impl App {
                         }
                     }
                 });
+                ui.menu_button(t("File", "Dosya"), |ui| self.file_menu(ui));
                 ui.add_space(10.0);
                 for (tr, name) in [(true, "TR"), (false, "EN")] {
                     if ui.selectable_label(turkish() == tr, name).clicked() {
                         set_turkish(tr);
                     }
                 }
+                let now = ui.input(|i| i.time);
+                self.notice.take_if(|(_, end)| *end < now);
+                if let Some((s, _)) = &self.notice {
+                    ui.add(egui::Label::new(RichText::new(s).color(RED)).truncate());
+                }
             });
         });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        if ui.button(t("Open setup…  Ctrl+O", "Düzenek aç…  Ctrl+O")).clicked() {
+            ui.close();
+            self.open(now);
+        }
+        if ui.button(t("Save setup…  Ctrl+S", "Düzeneği kaydet…  Ctrl+S")).clicked() {
+            ui.close();
+            self.save_setup(now);
+        }
+        ui.separator();
+        if ui.button(t("Save picture…", "Resim kaydet…")).clicked() {
+            ui.close();
+            self.picture = What::Picture.ask_save();
+            if self.picture.is_some() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+        }
+        let tip = t("The signal at the probe, two seconds", "Probdaki sinyal, iki saniye");
+        if ui.button(t("Save I/Q as WAV…", "I/Q’yu WAV kaydet…")).on_hover_text(tip).clicked() {
+            ui.close();
+            if let Some(p) = What::Recording.ask_save() {
+                let b = files::wav(&self.frame.nodes[self.at()].iq, self.frame.sig.fs, 2.0);
+                self.tell(std::fs::write(&p, b).map_err(|e| e.to_string()), &p, now);
+            }
+        }
+    }
+
+    fn tell(&mut self, r: Result<(), String>, p: &std::path::Path, now: f64) {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let s = match r {
+            Ok(()) => format!("{} {name}", t("Saved", "Kaydedildi:")),
+            Err(e) => e,
+        };
+        self.notice = Some((s, now + 6.0));
+    }
+
+    fn save_setup(&mut self, now: f64) {
+        let Some(p) = What::Setup.ask_save() else { return };
+        let s = Setup { source: self.src.clone(), chain: self.chain.clone() };
+        let r = s.to_text().and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string()));
+        self.tell(r, &p, now);
+    }
+
+    fn open(&mut self, now: f64) {
+        let Some(p) = files::ask_open() else { return };
+        match files::open(&p) {
+            Ok(s) => self.take(s),
+            Err(e) => self.notice = Some((e, now + 10.0)),
+        }
+    }
+
+    fn take(&mut self, s: Setup) {
+        (self.src, self.chain) = (s.source, s.chain);
+        files::renumber(&mut self.chain, &mut self.next_id);
+        self.preset = None;
+        self.sel = self.chain.last().map_or(Sel::Modulator, |b| Sel::Block(b.id));
+        self.probe = usize::MAX;
+        self.tdiv = None;
+        self.marks = [[None; 2]; 2];
+        self.stale = true;
+    }
+
+    fn take_picture(&mut self, ctx: &egui::Context, now: f64) {
+        if self.picture.is_none() {
+            return;
+        }
+        let img = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = img {
+            let p = self.picture.take().unwrap_or_default();
+            self.tell(files::save_picture(&p, &img), &p, now);
+        }
     }
 
     /// The block diagram, with small measurements under every stage.
@@ -529,7 +751,8 @@ impl App {
                     }
                     if i > 0 && self.frame.nodes.get(k).is_some_and(|n| n.over) {
                         let at = pos2(r.right() - 8.0, r.top() + 82.0);
-                        p.text(at, Align2::RIGHT_TOP, t("compressing", "sıkışıyor"), theme::bold(13.0), RED);
+                        let adc = i > 1 && self.chain[i - 2].ty == Type::Adc;
+                        p.text(at, Align2::RIGHT_TOP, if adc { t("clipping", "kırpıyor") } else { t("compressing", "sıkışıyor") }, theme::bold(13.0), RED);
                     }
                 }
             });
@@ -547,6 +770,9 @@ impl App {
             Kind::Cw => t("constant", "sabit").into(),
             Kind::Am | Kind::Fm => format!("{} kHz {}", num(s.tone_khz, 1), t("tone", "ses")),
             Kind::Ssb => t("a vowel", "ünlü ses").into(),
+            Kind::Morse => format!("PARIS, {} wpm", num(s.wpm, 0)),
+            Kind::Rtty => "CQ CQ TEST".into(),
+            Kind::Ft8 => t("79 symbols", "79 sembol").into(),
             Kind::TwoTone => format!("{} kHz {}", num(s.spacing_khz, 0), t("apart", "aralık")),
             _ => t("bits", "bit dizisi").into(),
         }
@@ -563,7 +789,7 @@ impl App {
     fn small_scope(&self, p: &egui::Painter, r: Rect, k: Option<usize>, c: egui::Color32) {
         let sig = &self.frame.sig;
         let Some(nd) = k.and_then(|k| self.frame.nodes.get(k)) else {
-            return plot::message(p, r, sig, sig.span, self.src.kind.has_rate());
+            return plot::message(p, r, sig, sig.span, self.src.kind.is_digital());
         };
         let sc = Scope::new(&self.frame, nd);
         let peak = sc.peak(sig.span);
@@ -609,15 +835,23 @@ impl App {
             let shown = match p.unit {
                 "×bw" => si(*v * bw, "Hz"),
                 "×f" => si(*v * f0 * 1e6, "Hz"),
+                "÷bw" => si(*v / bw, "s"),
                 "dBc/Hz" => "dBc/Hz".into(),
                 u => u.into(),
             };
-            slider(ui, p.name(), v, p.min, p.max, p.step, &shown);
+            if p.wide() {
+                wide_slider(ui, p.name(), v, p.min, p.max, &shown);
+            } else {
+                slider(ui, p.name(), v, p.min, p.max, p.step, &shown);
+            }
         }
         let (id, n) = (b.id, self.chain.len());
         let mut act = None;
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.chain[i].on, if before.on { t("In line", "Devrede") } else { t("Bypassed", "Devre dışı") });
+            let name = if before.on { t("In line", "Devrede") } else { t("Bypassed", "Devre dışı") };
+            if ui.add(egui::Button::new(name).selected(before.on)).clicked() {
+                self.chain[i].on = !before.on;
+            }
             if ui.add_enabled(i > 0, egui::Button::new("◀")).on_hover_text(t("Move left", "Sola taşı")).clicked() {
                 act = Some(i - 1);
             }
@@ -657,6 +891,13 @@ impl App {
         if s.kind == Kind::Fm {
             slider(ui, t("Deviation", "Frekans sapması"), &mut s.dev_khz, 0.0, 10.0, 0.1, "kHz");
         }
+        if s.kind == Kind::Morse {
+            slider(ui, t("Speed", "Hız"), &mut s.wpm, 5.0, 60.0, 1.0, "wpm");
+            slider(ui, t("Rise time", "Yükselme süresi"), &mut s.rise_ms, 0.0, 20.0, 0.5, "ms");
+        }
+        if s.kind == Kind::Rtty {
+            slider(ui, t("Shift", "Ton kayması"), &mut s.shift_hz, 85.0, 850.0, 5.0, "Hz");
+        }
         if s.kind == Kind::TwoTone {
             slider(ui, t("Tone spacing", "Ton aralığı"), &mut s.spacing_khz, 1.0, 200.0, 1.0, "kHz");
         }
@@ -670,12 +911,13 @@ impl App {
             });
         }
         slider(ui, t("Output level", "Çıkış seviyesi"), &mut s.dbm, -130.0, 10.0, 1.0, "dBm");
-        slider(ui, t("Carrier", "Taşıyıcı"), &mut s.fc_mhz, 1.0, 2500.0, 0.1, "MHz");
+        slider(ui, t("Carrier", "Taşıyıcı"), &mut s.fc_mhz, 1.0, 2500.0, 0.001, "MHz");
         slider(ui, t("IQ imbalance", "IQ dengesizliği"), &mut s.iq_pct, 0.0, 20.0, 1.0, "%");
         if *s != before {
             if s.kind != before.kind {
                 self.preset = None;
                 self.tdiv = None;
+                self.marks = [[None; 2]; 2];
             }
             self.stale = true;
         }
@@ -711,7 +953,8 @@ impl App {
                 }
             });
         });
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sp_h), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sp_h), Sense::click_and_drag());
+        self.move_marks(r, &resp);
         let gain = if self.normalise { self.plan.gain } else { 0.0 };
         let compare = self.compare && self.at() > 0;
         let mut traces = vec![];
@@ -723,26 +966,82 @@ impl App {
         }
         traces.push((&self.out.avg[..], RED, 0.0));
         if self.wide && !self.wide_out.avg.is_empty() {
-            let (trace, lines) = (&self.wide_out.avg[..], &self.lines[..]);
-            let w = plot::Wide { trace, lines, span_mhz: self.wide_span, top: self.wide_top, range: 100.0 };
-            w.draw(ui.painter(), r);
+            self.wideband().draw(ui.painter(), r);
         } else {
-            self.channel(ui.painter(), r, resp.hover_pos(), traces);
+            let hover = resp.hover_pos().filter(|_| self.held.is_none());
+            self.channel(hover, traces).draw(ui.painter(), r);
         }
         self.lower_screen(ui, low_h, compare, gain);
     }
 
-    fn channel(&self, p: &egui::Painter, r: Rect, hover: Option<Pos2>, traces: Vec<(&[f64], egui::Color32, f64)>) {
-        let s = plot::Spectrum {
+    /// A press takes hold of the nearest marker and the mouse carries it along.
+    fn move_marks(&mut self, r: Rect, resp: &egui::Response) {
+        if !resp.is_pointer_button_down_on() {
+            self.held = None;
+            return;
+        }
+        let Some(at) = resp.interact_pointer_pos() else { return };
+        let hz = self.pick(r, at.x);
+        let m = &mut self.marks[usize::from(self.wide)];
+        let near = |i: &usize| m[*i].map(|v| (v - hz).abs());
+        let held = self.held.or_else(|| (0..2).filter(|i| m[*i].is_some()).min_by(|a, b| near(a).partial_cmp(&near(b)).unwrap()));
+        if let Some(i) = held {
+            m[i] = Some(hz);
+        }
+        self.held = held;
+    }
+
+    fn pick(&self, r: Rect, x: f32) -> f64 {
+        if self.wide && !self.wide_out.avg.is_empty() {
+            self.wideband().pick(r, x)
+        } else {
+            self.channel(None, vec![(&self.out.avg[..], RED, 0.0)]).pick(r, x)
+        }
+    }
+
+    /// Puts marker `i` on the strongest point that is clear of the other marker, or takes it away.
+    fn toggle_mark(&mut self, i: usize) {
+        let w = usize::from(self.wide);
+        if self.marks[w][i].take().is_some() {
+            return;
+        }
+        let other = self.marks[w][1 - i];
+        let v = if self.wide { &self.wide_out.avg } else { &self.out.avg };
+        let n = v.len() as f64;
+        let hz = |j: usize| {
+            if self.wide { j as f64 / (n - 1.0) * self.wide_span * 1e6 } else { (j as f64 / n - 0.5) * self.frame.sig.fs }
+        };
+        let width = if self.wide { self.wide_span * 1e6 } else { plot::SPAN * self.frame.sig.fs / self.zoom };
+        let seen = |j: &usize| self.wide || hz(*j).abs() <= width / 2.0;
+        // a peak of its own, not the flank of the one already marked
+        let top = |j: &usize| v[j.saturating_sub(3)..(*j + 4).min(v.len())].iter().all(|x| *x <= v[*j]);
+        let clear = |j: &usize| other.is_none_or(|o| (hz(*j) - o).abs() > width / 60.0 && top(j));
+        let j = (0..v.len()).filter(|j| seen(j) && clear(j)).max_by(|a, b| v[*a].total_cmp(&v[*b]));
+        self.marks[w][i] = j.map(hz);
+    }
+
+    fn wideband(&self) -> plot::Wide<'_> {
+        plot::Wide {
+            trace: &self.wide_out.avg,
+            lines: &self.lines,
+            span_mhz: self.wide_span,
+            top: self.wide_top,
+            range: 100.0,
+            marks: self.marks[1],
+        }
+    }
+
+    fn channel<'a>(&self, hover: Option<Pos2>, traces: Vec<(&'a [f64], egui::Color32, f64)>) -> plot::Spectrum<'a> {
+        plot::Spectrum {
             fs: self.frame.sig.fs,
             f_mhz: self.frame.nodes[self.at()].f_mhz,
             zoom: self.zoom,
             top: self.top,
             range: self.range(),
             hover,
+            marks: self.marks[0],
             traces,
-        };
-        s.draw(p, r);
+        }
     }
 
     fn lower_screen(&mut self, ui: &mut Ui, low_h: f32, compare: bool, gain: f64) {
@@ -750,6 +1049,8 @@ impl App {
             ui.set_height(30.0);
             ui.selectable_value(&mut self.lower, Lower::Scope, t("Oscilloscope", "Osiloskop"));
             ui.selectable_value(&mut self.lower, Lower::Waterfall, t("Waterfall", "Şelale"));
+            self.stale |= ui.selectable_value(&mut self.lower, Lower::Levels, t("Levels", "Seviyeler")).changed();
+            self.stale |= ui.selectable_value(&mut self.lower, Lower::Sweep, t("Power sweep", "Güç taraması")).changed();
             if self.lower == Lower::Scope {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.scope_controls(ui));
             }
@@ -757,6 +1058,19 @@ impl App {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), low_h), Sense::hover());
         match self.lower {
             Lower::Scope => self.scope(ui.painter(), r, resp.hover_pos(), compare, gain),
+            Lower::Sweep => {
+                plot::sweep(ui.painter(), r, &self.sweep, &linearity(&self.sweep), self.src.dbm);
+            }
+            Lower::Levels => {
+                let names: Vec<&str> =
+                    std::iter::once(self.src.kind.name())
+                        .chain(self.chain.iter().map(|b| b.ty.name()))
+                        .chain([t("Analyser", "Analizör")])
+                        .collect();
+                if self.levels.len() == names.len() {
+                    plot::levels(ui.painter(), r, &self.levels, &names, self.at());
+                }
+            }
             Lower::Waterfall => {
                 let tex = self.wf_tex.get_or_insert_with(|| {
                     ui.ctx().load_texture("waterfall", ColorImage::filled(WF, PAPER), TextureOptions::NEAREST)
@@ -773,13 +1087,16 @@ impl App {
     fn scope_controls(&mut self, ui: &mut Ui) {
         let span = self.span();
         let nd = &self.frame.nodes[self.at()];
-        let (f_hz, max) = (nd.f_mhz * 1e6, Scope::new(&self.frame, nd).max_span());
+        let (f_hz, max) = ((nd.f_mhz * 1e6).max(1e3), Scope::new(&self.frame, nd).max_span());
         let now = match self.tdiv {
             None => format!("{}, {}/{}", t("Auto", "Otomatik"), si(span / 10.0, "s"), t("div", "böl")),
             Some(d) => per_div(d),
         };
-        ComboBox::from_id_salt("time").width(170.0).height(360.0).selected_text(now).show_ui(ui, |ui| {
+        let mut zoom = false;
+        ComboBox::from_id_salt("time").width(150.0).height(360.0).selected_text(now).show_ui(ui, |ui| {
             ui.selectable_value(&mut self.tdiv, None, t("Auto", "Otomatik"));
+            let tip = t("Close enough to see single cycles", "Tek tek çevrimler görünecek kadar yakınlaşır");
+            zoom = ui.selectable_label(false, t("Zoom to carrier", "Taşıyıcıya yaklaş")).on_hover_text(tip).clicked();
             let carrier = round_up(0.5 / f_hz);
             for e in -10..0 {
                 for m in [1.0, 2.0, 5.0] {
@@ -790,7 +1107,7 @@ impl App {
                 }
             }
         });
-        if ui.button(t("Zoom to carrier", "Taşıyıcıya yaklaş")).on_hover_text(t("Close enough to see single cycles", "Tek tek çevrimler görünecek kadar yakınlaşır")).clicked() {
+        if zoom {
             self.tdiv = Some(round_up(0.5 / f_hz));
             self.wave = Wave::Rf;
         }
@@ -802,7 +1119,7 @@ impl App {
         let (sig, span, f) = (&self.frame.sig, self.span(), plot::field(r));
         if self.sel == Sel::Message {
             ScopeAxes { span, vdiv: None, hover: None }.draw(p, r);
-            return plot::message(p, f, sig, span, self.src.kind.has_rate());
+            return plot::message(p, f, sig, span, self.src.kind.is_digital());
         }
         let ax = ScopeAxes { span, vdiv: Some(self.vdiv), hover };
         ax.draw(p, r);
@@ -838,6 +1155,16 @@ impl App {
             });
         });
         self.stale |= changed;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Markers", "İşaretçiler")).color(DIM));
+            for (i, n) in ["M1", "M2"].into_iter().enumerate() {
+                let on = self.marks[usize::from(self.wide)][i].is_some();
+                let tip = t("Starts on a peak; drag it in the spectrum", "Tepeye konur; spektrumda sürükle");
+                if ui.selectable_label(on, n).on_hover_text(tip).clicked() {
+                    self.toggle_mark(i);
+                }
+            }
+        });
         ui.add_space(4.0);
         self.values_and_symbols(ui);
     }
@@ -886,9 +1213,71 @@ impl App {
             ui.label(RichText::new(s).font(theme::bold(14.0)).color(RED));
         }
         ui.add_space(4.0);
+        if self.src.kind.has_sound() {
+            return self.receiver(ui);
+        }
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 176.0), Sense::hover());
         let pts: Option<&[C]> = self.syms.as_ref().map(|s| &s.pts[..]);
         plot::constellation(ui.painter(), r, pts);
+    }
+
+    fn listen(&mut self, on: bool) {
+        (self.player, self.sound_error) = (None, None);
+        if on {
+            match Player::open(self.output.as_deref()) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => self.sound_error = Some(e),
+            }
+        }
+    }
+
+    fn output_choice(&mut self, ui: &mut Ui) {
+        let default = t("Default sound output", "Varsayılan ses çıkışı");
+        // while playing, the name of the output that is really in use
+        let now = self.player.as_ref().map(|p| p.output.clone()).or(self.output.clone());
+        let before = self.output.clone();
+        let w = ui.available_width();
+        let list = ComboBox::from_id_salt("output").width(w).truncate().selected_text(now.unwrap_or(default.into()));
+        let open = list.show_ui(ui, |ui| {
+            if self.outputs.is_empty() {
+                self.outputs = audio::outputs();
+            }
+            ui.selectable_value(&mut self.output, None, default);
+            for n in &self.outputs {
+                ui.selectable_value(&mut self.output, Some(n.clone()), n);
+            }
+        });
+        if open.inner.is_none() {
+            self.outputs.clear();
+        }
+        if self.output != before {
+            // choosing an output means wanting to hear it
+            self.listen(true);
+        }
+    }
+
+    /// The demodulated sound at the probe.
+    fn receiver(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let on = self.player.is_some();
+            let tip = t("Demodulates the signal at the probe", "Probdaki sinyali demodüle eder");
+            let name = format!("🔊 {}", t("Listen", "Dinle"));
+            if ui.add(egui::Button::new(name).selected(on)).on_hover_text(tip).clicked() {
+                self.listen(!on);
+            }
+            ui.spacing_mut().slider_width = 140.0;
+            ui.add(Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
+                .on_hover_text(t("Volume", "Ses düzeyi"));
+        });
+        self.output_choice(ui);
+        if let Some(e) = &self.sound_error {
+            ui.label(RichText::new(e).color(RED));
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 101.0), Sense::hover());
+        if let Some(a) = &self.sound {
+            let span = if self.src.kind == Kind::Cw { 6e-3 } else { self.frame.sig.span };
+            plot::sound(ui.painter(), r, a, span);
+        }
     }
 
     /// Readings at the probe.
@@ -907,8 +1296,11 @@ impl App {
             (t("Adjacent channel", "Komşu kanal"), format!("{} dB", num(db(band(p, fs, c + 1.15 * bw, bw, d) / ch), 1)))
         };
         let snr = self.src.dbm - db(stagescope::kt() * bw) - self.plan.nf;
-        let evm = match &self.syms {
-            None => t("none", "yok").into(),
+        let quality = match &self.syms {
+            None => match &self.sound {
+                Some(a) => format!("{} dB", num(a.sinad.min(60.0), 1)),
+                None => t("none", "yok").into(),
+            },
             Some(s) if s.evm > 60.0 => t("unreadable", "çözülemiyor").into(),
             Some(s) => format!("{} %", num(s.evm, 1)),
         };
@@ -920,7 +1312,7 @@ impl App {
             (t("Noise figure", "Gürültü sayısı"), format!("{} dB", num(self.plan.nf, 1))),
             (t("Calculated SNR", "Hesaplanan SNR"), format!("{} dB", num(snr, 1))),
             side,
-            ("EVM", evm),
+            (if self.sound.is_some() { t("SINAD of the sound", "Ses SINAD") } else { "EVM" }, quality),
         ]
     }
 }
@@ -936,9 +1328,28 @@ fn block_note(b: &Block, f_mhz: f64) -> String {
         Type::Coax => format!("{} m, {} dB", num(b.p[0], 0), num(g, 1)),
         Type::Far => format!("{} MHz, {} dBm", num(b.p[0], 1), num(b.p[1], 0)),
         Type::Lpf => format!("{}, {} dB", si(b.p[0] * f_mhz * 1e6, "Hz"), num(g, 1)),
+        Type::Path => format!("{} km, {} dB", three(b.p[0]), num(g, 0)),
+        Type::Echo => format!("{} dB", num(b.p[1], 0)),
+        Type::Adc => format!("{} bit, {} MS/s", num(b.p[0], 0), num(b.p[1], 0)),
         Type::Mixer => format!("LO {} MHz", num(b.p[0], 0)),
         _ => format!("{}{} dB", if g > 0.0 { "+" } else { "" }, num(g, 1)),
     }
+}
+
+/// Three significant digits.
+fn three(x: f64) -> String {
+    num(x, (2 - x.abs().max(1e-3).log10().floor() as i32).clamp(0, 3) as usize)
+}
+
+/// For values that span many decades.
+fn wide_slider(ui: &mut Ui, name: &str, v: &mut f64, min: f64, max: f64, unit: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).color(DIM));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(unit));
+    });
+    ui.spacing_mut().slider_width = 176.0;
+    let s = Slider::new(v, min..=max).logarithmic(true).custom_formatter(|x, _| three(x));
+    ui.add(s.custom_parser(|s| s.replace(',', ".").trim().parse().ok()));
 }
 
 /// Name and unit above, slider below; the value can be typed in as well.
@@ -948,7 +1359,11 @@ fn slider(ui: &mut Ui, name: &str, v: &mut f64, min: f64, max: f64, step: f64, u
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(unit));
     });
     ui.spacing_mut().slider_width = 176.0;
-    let d = if step < 1.0 { 1 } else { 0 };
+    let d = match step {
+        ..0.01 => 3,
+        ..1.0 => 1,
+        _ => 0,
+    };
     ui.add(
         Slider::new(v, min..=max)
             .step_by(step)
@@ -959,12 +1374,15 @@ fn slider(ui: &mut Ui, name: &str, v: &mut f64, min: f64, max: f64, step: f64, u
 
 #[cfg(feature = "shot")]
 impl App {
-    /// Starts with `RFT=experiment,stage,view,tr`; view: iq, near, waterfall, message, wide, narrow.
+    /// Starts with `RFT=experiment,stage,view,tr`; view: iq, near, waterfall, message, wide, narrow, levels, sweep, marks.
     fn shot_setup(&mut self) {
         let v = std::env::var("RFT").unwrap_or_default();
         let mut it = v.split(',');
         if let Some(i) = it.next().and_then(|x| x.parse().ok()) {
             self.load(i);
+        }
+        if let Some(i) = std::env::var("RFT_KIND").ok().and_then(|x| x.parse::<usize>().ok()) {
+            self.src.kind = Kind::ALL[i];
         }
         match it.next().and_then(|x| x.parse::<usize>().ok()) {
             Some(0) => self.select(Sel::Modulator),
@@ -978,6 +1396,8 @@ impl App {
             "message" => self.select(Sel::Message),
             "wide" => self.wide = true,
             "narrow" => self.wide = false,
+            "levels" => self.lower = Lower::Levels,
+            "sweep" => self.lower = Lower::Sweep,
             _ => {}
         }
         set_turkish(it.next() == Some("tr"));
@@ -986,10 +1406,26 @@ impl App {
     fn shot_take(&mut self, ctx: &egui::Context) {
         self.shot += 1;
         ctx.request_repaint();
-        if self.shot < 40 {
+        if self.shot == 3 && std::env::var("RFT").is_ok_and(|v| v.contains("marks")) {
+            self.toggle_mark(0);
+            self.toggle_mark(1);
+        }
+        // everything the File menu does, without its dialogs
+        if let (5, Ok(dir)) = (self.shot, std::env::var("RFT_FILES")) {
+            let dir = std::path::PathBuf::from(dir);
+            let s = Setup { source: self.src.clone(), chain: self.chain.clone() };
+            std::fs::write(dir.join("t.stagescope"), s.to_text().unwrap()).unwrap();
+            self.take(files::open(&dir.join("t.stagescope")).unwrap());
+            std::fs::write(dir.join("t.wav"), files::wav(&self.frame.nodes[0].iq, self.frame.sig.fs, 2.0)).unwrap();
+            self.picture = Some(dir.join("t.png"));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        // long enough to measure the sound
+        let end = if std::env::var("RFT_HOLD").is_ok() { 400 } else { 40 };
+        if self.shot < end {
             self.step();
         }
-        if self.shot == 40 {
+        if self.shot == end {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         let img = ctx.input(|i| {
@@ -1003,6 +1439,49 @@ impl App {
             b.extend(img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]));
             let _ = std::fs::write(std::env::var("RFT_OUT").unwrap_or("rft.ppm".into()), b);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "shot")))]
+mod tests {
+    use super::*;
+
+    /// Finds a text, English or Turkish, and clicks it, as a user would: in the middle of drawing,
+    /// while the frame measured before is still the latest.
+    fn click(a: &mut App, ctx: &egui::Context, at: (&str, &str)) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 920.0));
+        let mut point = None;
+        for step in 0..4 {
+            let mut events = vec![];
+            if let Some(p) = point {
+                events.push(egui::Event::PointerMoved(p));
+                if step > 1 {
+                    let modifiers = egui::Modifiers::NONE;
+                    events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: step == 2, modifiers });
+                }
+            }
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| a.draw(ui));
+            let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if [at.0, at.1].contains(&t.galley.text()) => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            point = point.or(texts.last());
+        }
+        assert!(point.is_some(), "no {at:?}");
+    }
+
+    #[test]
+    fn choosing_a_longer_chain_does_no_harm() {
+        let ctx = egui::Context::default();
+        let mut a = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        a.load(0);
+        // those the open list shows without scrolling
+        for p in [10, 5, 0, 7, 0, 9, 0, 4, 0, 10] {
+            let name = a.preset.map_or(("None", "Serbest"), |i| preset::ALL[i].name);
+            click(&mut a, &ctx, name);
+            click(&mut a, &ctx, preset::ALL[p].name);
+            assert_eq!(a.preset, Some(p));
         }
     }
 }

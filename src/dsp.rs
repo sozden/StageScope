@@ -34,11 +34,13 @@ pub struct Dsp {
     planner: FftPlanner<f64>,
     windows: HashMap<usize, Arc<Window>>,
     pub rng: Rng,
+    /// Seconds since the start; moves what changes slowly from frame to frame.
+    pub time: f64,
 }
 
 impl Default for Dsp {
     fn default() -> Self {
-        Dsp { planner: FftPlanner::new(), windows: HashMap::new(), rng: Rng::new(0x5DEE_CE66) }
+        Dsp { planner: FftPlanner::new(), windows: HashMap::new(), rng: Rng::new(0x5DEE_CE66), time: 0.0 }
     }
 }
 

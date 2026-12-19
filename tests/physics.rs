@@ -1,8 +1,9 @@
 //! The calculations against textbook formulas.
 
-use stagescope::chain::{Block, Frame, IP2_ABOVE_IP3, P1_BELOW_IP3, Type, What, plan, run};
+use stagescope::chain::{Block, Frame, IP2_ABOVE_IP3, P1_BELOW_IP3, Type, What, levels, plan, run};
+use stagescope::demod::demodulate;
 use stagescope::dsp::Dsp;
-use stagescope::measure::{SA_NF, Scope, WIDE, band, lines, rbw, spectrum, symbols, wide};
+use stagescope::measure::{SA_NF, Scope, WIDE, band, lines, linearity, rbw, spectrum, sweep_step, symbols, wide};
 use stagescope::signal::{Kind, Source};
 use stagescope::{db, kt, preset};
 
@@ -47,6 +48,9 @@ fn every_signal_has_its_set_power() {
         let want = match k {
             Kind::Am => -30.0 + db(1.0 + 0.7 * 0.7 / 2.0),
             Kind::TwoTone => -30.0 + db(2.0),
+            // the key is down for 22 of 50 units; the edges take a little of that
+            Kind::Morse => -30.0 + db(22.0 / 50.0) - 0.15,
+            Kind::Ft8 => -30.0 + db(79.0 * 200.0 / 16384.0),
             _ => -30.0,
         };
         near(db(band(&p, fr.sig.fs, fr.sig.ctr, 1.3 * fr.sig.bw, &mut d)), want, 0.2, k.name());
@@ -237,4 +241,201 @@ fn wideband_lines_read_their_power() {
     near(db(v.iter().copied().fold(0.0, f64::max)), 0.0, 0.2, "channel");
     let at = (870.0 / 1500.0 * (WIDE - 1) as f64).round() as usize;
     near(db(v[at]), zone(&fr, What::Second).unwrap().1, 0.5, "second harmonic");
+}
+
+#[test]
+fn every_bit_lowers_the_rounding_noise_by_six_db() {
+    let mut d = Dsp::default();
+    for bits in [4.0, 8.0, 10.0] {
+        let s = Source { fc_mhz: 14.0, ..src(Kind::Cw, -3.0) };
+        let (_, p) = measure(&s, &[block(Type::Adc, &[bits, 50.0, 0.0])], 2048, &mut d);
+        let floor = p[200..700].iter().sum::<f64>() / 500.0 / rbw(1e5, 2048, &mut d);
+        // 6.02 n + 1.76 dB below a full-scale sine, spread over half the sample rate
+        near(db(floor), -(6.02 * bits + 1.76) - db(25e6), 0.3, "quantisation noise");
+        let pl = plan(&s, &[block(Type::Adc, &[bits, 50.0, 0.0])]);
+        near(pl.nf + db(kt()), db(floor), 0.5, "noise figure of the converter");
+    }
+}
+
+#[test]
+fn sampling_folds_and_reverses_the_band() {
+    let mut d = Dsp::default();
+    let s = Source { fc_mhz: 72.0, ..src(Kind::Ssb, -10.0) };
+    for (rate, f, inv) in [(100.0, 28.0, true), (70.0, 2.0, false), (200.0, 72.0, false)] {
+        let (fr, p) = measure(&s, &[block(Type::Adc, &[14.0, rate, 10.0])], 2048, &mut d);
+        let nd = &fr.nodes[1];
+        near(nd.f_mhz, f, 1e-9, "alias");
+        assert_eq!(nd.inv, inv);
+        let side = if inv { -1500.0 } else { 1500.0 };
+        near(db(band(&p, fr.sig.fs, side, 2800.0, &mut d)), -10.0, 0.2, "voice band");
+    }
+}
+
+#[test]
+fn an_alias_lands_in_the_channel_unless_filtered() {
+    let mut d = Dsp::default();
+    let s = Source { fc_mhz: 14.2, ..src(Kind::Qpsk, -20.0) };
+    let far = block(Type::Far, &[25.82, -20.0]);
+    let adc = block(Type::Adc, &[12.0, 40.0, 0.0]);
+    let (fr, p) = measure(&s, &[far.clone(), adc.clone()], 2048, &mut d);
+    let at = -20e3;
+    let with = line(&fr, &p, at, &mut d);
+    let (fr, p) = measure(&s, &[far, block(Type::Lpf, &[1.2, 0.0, 9.0]), adc], 2048, &mut d);
+    assert!(with > -21.0 && line(&fr, &p, at, &mut d) < with - 8.0);
+}
+
+#[test]
+fn a_converter_clips_at_full_scale() {
+    let mut d = Dsp::default();
+    for (dbm, over) in [(-1.0, false), (6.0, true)] {
+        let s = Source { fc_mhz: 3.0, ..src(Kind::Cw, dbm) };
+        let fr = run(&s, &[block(Type::Adc, &[8.0, 50.0, 0.0])], &mut d);
+        assert_eq!(fr.nodes[1].over, over);
+        let sc = Scope::new(&fr, &fr.nodes[1]);
+        let top = (0..400).map(|i| sc.rf(i as f64 * 5e-9).abs()).fold(0.0, f64::max);
+        // 0 dBm is 316 mV peak across 50 ohms
+        assert!(top <= 0.3163, "{top}");
+    }
+    // a sine 6 dB over full scale keeps 60.9% of its fundamental
+    let s = Source { fc_mhz: 3.0, ..src(Kind::Cw, 6.0206) };
+    let (fr, p) = measure(&s, &[block(Type::Adc, &[12.0, 50.0, 0.0])], 2048, &mut d);
+    near(line(&fr, &p, 0.0, &mut d), 6.0206 + 2.0 * db(0.609), 0.1, "clipped fundamental");
+}
+
+#[test]
+fn levels_follow_gain_noise_figure_and_limits() {
+    let mut d = Dsp::default();
+    let s = src(Kind::Qpsk, -70.0);
+    let c = [block(Type::Att, &[10.0]), block(Type::Lna, &[20.0, 2.0, -5.0])];
+    let fr = run(&s, &c, &mut d);
+    let v = levels(&c, &fr, &mut d);
+    let ktb = db(kt() * fr.sig.bw);
+    for (l, (sig, noise)) in v.iter().zip([(-70.0, 0.0), (-80.0, 0.0), (-60.0, 22.0)]) {
+        near(db(l.signal), sig, 0.2, "signal");
+        near(db(l.noise) - ktb, noise, 0.01, "noise");
+    }
+    near(v[2].limit.unwrap(), -5.0 - P1_BELOW_IP3 + 19.0, 1e-9, "output limit");
+    assert!(v[1].limit.is_none());
+    // the last entry is what the analyser makes of it
+    near(db(v[3].signal / v[3].noise), -70.0 - ktb - plan(&s, &c).nf, 0.2, "SNR at the analyser");
+    // a strong neighbour takes gain from signal and noise alike
+    let c = [block(Type::Interferer, &[-18.0, 1.6]), block(Type::Lna, &[25.0, 0.8, -20.0])];
+    let fr = run(&src(Kind::Qpsk, -62.0), &c, &mut d);
+    let v = levels(&c, &fr, &mut d);
+    assert!(db(v[2].signal) < -62.0 + 25.0 - 5.0);
+    // the limiter of `amplify`, linearised around the neighbour: gain for the signal, mirror for noise
+    let u = 2.0 * 10f64.powf(0.2);
+    let m = 0.5 * u / (1.0 + u);
+    let mirror = db(1.0 + (m / (1.0 - m)).powi(2));
+    near(db(v[2].signal / v[2].noise), -62.0 - ktb - 0.8 - mirror, 0.3, "SNR under compression");
+}
+
+#[test]
+fn clean_signals_sound_clean_and_weak_ones_do_not() {
+    let mut d = Dsp::default();
+    let mut sinad = |s: &Source, c: &[Block]| {
+        let fr = run(s, c, &mut d);
+        demodulate(s, &fr, fr.nodes.last().unwrap(), &mut d).map(|a| a.sinad)
+    };
+    for k in [Kind::Cw, Kind::Am, Kind::Fm, Kind::Ssb, Kind::Morse, Kind::Rtty, Kind::Ft8] {
+        let clean = sinad(&src(k, -40.0), &[]).unwrap();
+        assert!(clean > 35.0, "{k:?} {clean}");
+        let weak = sinad(&src(k, -115.0), &[]).unwrap();
+        assert!(weak < 20.0, "{k:?} {weak}");
+        // the LO above the signal turns the band around; the receiver follows
+        let turned = sinad(&src(k, -40.0), &[block(Type::Mixer, &[500.0, 7.0, -130.0])]).unwrap();
+        assert!(turned > 30.0, "{k:?} {turned}");
+    }
+    let (weak, lna) = (src(Kind::Ssb, -112.0), block(Type::Lna, &[25.0, 0.8, -5.0]));
+    let (a, b) = (sinad(&weak, &[]).unwrap(), sinad(&weak, &[lna]).unwrap());
+    assert!(b > a + 10.0, "{a} {b}");
+    assert!(sinad(&src(Kind::Qpsk, -40.0), &[]).is_none());
+}
+
+#[test]
+fn free_space_takes_what_the_formula_says() {
+    let mut d = Dsp::default();
+    // 38 600 km at 2.4 GHz: 191.8 dB
+    let s = Source { fc_mhz: 2400.0, ..src(Kind::Cw, 0.0) };
+    let c = [block(Type::Path, &[38600.0, 60.0, 500.0])];
+    let fr = run(&s, &c, &mut d);
+    let v = levels(&c, &fr, &mut d);
+    near(db(v[1].signal), -131.8, 0.3, "received level");
+    // the noise stays at room temperature
+    near(db(v[1].noise), db(kt() * fr.sig.bw), 0.05, "noise");
+    // Doppler moves the line
+    let (fr, p) = measure(&s, &[block(Type::Path, &[0.1, 0.0, 5000.0])], 2048, &mut d);
+    near(line(&fr, &p, 5000.0, &mut d), -(32.45 + 20.0 * (2400.0f64 * 0.1).log10()), 0.2, "shifted line");
+    // next to each other, antennas cannot gain power
+    assert!(block(Type::Path, &[0.001, 80.0, 0.0]).spec(435.0).gain <= 0.0);
+}
+
+#[test]
+fn an_echo_spoils_qpsk_but_not_ofdm() {
+    let mut d = Dsp::default();
+    let mut evm = |k: Kind| {
+        let (s, c) = (src(k, -20.0), [block(Type::Echo, &[2.0, -3.0, 0.0])]);
+        let fr = run(&s, &c, &mut d);
+        symbols(&s, &fr, &fr.nodes[1], &mut d).unwrap().evm
+    };
+    let (ofdm, qpsk) = (evm(Kind::Ofdm), evm(Kind::Qpsk));
+    assert!(ofdm < 5.0 && qpsk > 30.0, "{ofdm} {qpsk}");
+}
+
+#[test]
+fn an_echo_cuts_notches_where_it_should() {
+    let mut d = Dsp::default();
+    let s = Source { spacing_khz: 10.0, ..src(Kind::TwoTone, -20.0) };
+    for delay in [0.75, 1.5, 3.0] {
+        let (fr, p) = measure(&s, &[block(Type::Echo, &[delay, 0.0, 0.0])], 2048, &mut d);
+        let (lo, hi) = (line(&fr, &p, -5e3, &mut d), line(&fr, &p, 5e3, &mut d));
+        // |1 + exp(-j 2 pi f t)|^2 with f = 5 kHz
+        let want = |f: f64| 4.0 * (std::f64::consts::PI * f * delay / 15e3).cos().powi(2);
+        for (m, f) in [(lo, -5e3), (hi, 5e3)] {
+            let w = -20.0 + db(want(f));
+            if w > -60.0 { near(m, w, 0.1, "echo") } else { assert!(m < -60.0, "{m}") }
+        }
+    }
+}
+
+#[test]
+fn a_power_sweep_finds_the_data_sheet_values() {
+    let mut d = Dsp::default();
+    let c = [block(Type::Interferer, &[0.0, 1.6]), block(Type::Lna, &[20.0, 2.0, -5.0])];
+    let v: Vec<_> = (0..56).map(|i| sweep_step(&src(Kind::Qpsk, 0.0), &c, -90.0 + 2.0 * i as f64, &mut d)).collect();
+    let l = linearity(&v);
+    near(l.gain, 20.0, 0.1, "gain");
+    near(l.iip3.unwrap(), -5.0, 0.4, "IP3");
+    near(l.p1db.unwrap(), -5.0 - P1_BELOW_IP3, 0.3, "P1dB");
+    // nothing bends in a cable
+    let v: Vec<_> = (0..56).map(|i| sweep_step(&src(Kind::Cw, 0.0), &[block(Type::Att, &[10.0])], -90.0 + 2.0 * i as f64, &mut d)).collect();
+    let l = linearity(&v);
+    assert!(l.iip3.is_none() && l.p1db.is_none());
+}
+
+#[test]
+fn soft_keying_is_narrower() {
+    let mut d = Dsp::default();
+    let mut far = |rise_ms: f64| {
+        let (fr, p) = measure(&Source { rise_ms, ..src(Kind::Morse, -30.0) }, &[], 1024, &mut d);
+        db(band(&p, fr.sig.fs, 1000.0, 200.0, &mut d))
+    };
+    let (hard, soft) = (far(0.0), far(5.0));
+    assert!(hard > soft + 20.0, "{hard} {soft}");
+}
+
+#[test]
+fn slow_modes_have_their_real_timing() {
+    let mut d = Dsp::default();
+    let g = |k: Kind, d: &mut Dsp| Source { wpm: 20.0, ..src(k, -30.0) }.generate(d);
+    // PARIS at 20 words a minute takes three seconds; an FT8 transmission 12.64 s
+    near(16384.0 / g(Kind::Morse, &mut d).fs, 3.0, 1e-9, "word");
+    near(g(Kind::Ft8, &mut d).span, 12.64, 1e-9, "FT8");
+    near(g(Kind::Rtty, &mut d).fs / 64.0, 45.45, 1e-9, "baud");
+    // the points of every constellation have unit power
+    for k in [Kind::Psk8, Kind::Apsk16, Kind::Qam64] {
+        let s = g(k, &mut d);
+        let p = s.syms.iter().map(|z| z.norm_sqr()).sum::<f64>() / s.syms.len() as f64;
+        near(p, 1.0, 0.04, k.name());
+    }
 }

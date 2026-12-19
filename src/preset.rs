@@ -7,7 +7,7 @@ use crate::signal::{Kind, Source};
 type Stage = (Type, bool, &'static [(usize, f64)]);
 
 pub struct Preset {
-    name: (&'static str, &'static str),
+    pub name: (&'static str, &'static str),
     text: (&'static str, &'static str),
     src: fn() -> Source,
     /// Equipment, whether it is in line, and settings that differ from the defaults.
@@ -20,7 +20,7 @@ fn src(kind: Kind, dbm: f64) -> Source {
     Source { kind, dbm, ..Default::default() }
 }
 
-pub const ALL: [Preset; 10] = [
+pub const ALL: [Preset; 17] = [
     Preset {
         name: ("The AM envelope", "AM zarfı"),
         text: (
@@ -127,6 +127,84 @@ pub const ALL: [Preset; 10] = [
             (Type::Interferer, true, &[(0, -18.0)]),
             (Type::Bpf, false, &[]),
             (Type::Lna, true, &[(0, 25.0), (2, -20.0)]),
+        ],
+        wide: false,
+    },
+    Preset {
+        name: ("Listening to a weak voice", "Zayıf konuşmayı dinlemek"),
+        text: (
+            "An SSB voice at −112 dBm. Press Listen on the right: the voice is buried in hiss. Switch the LNA in and it comes out clearly. The Levels view shows why.",
+            "−112 dBm’de SSB konuşma. Sağdaki Dinle’ye bas: ses hışırtıya gömülü. LNA’yı devreye al, ses ortaya çıkar. Nedenini Seviyeler görünümü gösterir.",
+        ),
+        src: || Source { fc_mhz: 14.2, ..src(Kind::Ssb, -112.0) },
+        chain: &[(Type::Lna, false, &[(0, 25.0)])],
+        wide: false,
+    },
+    Preset {
+        name: ("Aliasing in the ADC", "ADC’de katlanma"),
+        text: (
+            "The ADC takes 40 million samples a second, so it cannot tell 25.82 MHz from 14.18 MHz. The distant signal folds into the channel. Switch in the low-pass filter ahead of the ADC and it goes away.",
+            "ADC saniyede 40 milyon örnek alır, bu yüzden 25,82 MHz ile 14,18 MHz’i ayıramaz. Uzak sinyal katlanıp kanalın içine düşer. ADC’den önceki alçak geçiren süzgeci devreye al, kaybolur.",
+        ),
+        src: || Source { fc_mhz: 14.2, ..src(Kind::Qpsk, -20.0) },
+        chain: &[
+            (Type::Far, true, &[(0, 25.82), (1, -20.0)]),
+            (Type::Lpf, false, &[(0, 1.2), (2, 9.0)]),
+            (Type::Adc, true, &[(0, 12.0), (1, 40.0), (2, 0.0)]),
+        ],
+        wide: false,
+    },
+    Preset {
+        name: ("How many bits are enough?", "Kaç bit yeter?"),
+        text: (
+            "With 4 bits the rounding noise of the ADC spoils a 64-QAM signal. Each extra bit lowers the noise by 6 dB. Then raise the modulator level until the ADC clips. Zoom to the carrier to see the steps.",
+            "4 bitte ADC’nin yuvarlama gürültüsü 64-QAM sinyalini bozar. Her ek bit gürültüyü 6 dB düşürür. Sonra modülatör seviyesini ADC kırpana kadar yükselt. Basamakları görmek için taşıyıcıya yaklaş.",
+        ),
+        src: || Source { fc_mhz: 3.5, ..src(Kind::Qam64, -14.0) },
+        chain: &[(Type::Adc, true, &[(0, 4.0), (1, 20.0), (2, 0.0)])],
+        wide: false,
+    },
+    Preset {
+        name: ("Key clicks", "Mors tıkırtısı"),
+        text: (
+            "The transmitter is keyed with hard edges, and the clicks spread far beyond the signal. Select the modulator and raise the rise time to 5 ms: the spectrum narrows at once. Listen to both.",
+            "Verici sert kenarlarla anahtarlanıyor, tıkırtılar sinyalin çok ötesine yayılıyor. Modülatörü seçip yükselme süresini 5 ms yap: spektrum hemen daralır. İkisini de dinle.",
+        ),
+        src: || Source { fc_mhz: 7.03, rise_ms: 0.0, ..src(Kind::Morse, -40.0) },
+        chain: &[],
+        wide: false,
+    },
+    Preset {
+        name: ("FT8 under the noise", "Gürültünün altında FT8"),
+        text: (
+            "In the 2500 Hz of a voice channel this signal lies 12 dB below the noise. Yet it is only 50 Hz wide, so a narrow RBW still finds it. Open the waterfall to see the tones step, and listen: the ear has a harder time.",
+            "Bu sinyal 2500 Hz’lik ses kanalında gürültünün 12 dB altında. Ama yalnız 50 Hz geniş, bu yüzden dar RBW onu yine bulur. Tonların adımlarını görmek için şelaleyi aç, sonra dinle: kulağın işi daha zor.",
+        ),
+        src: || Source { fc_mhz: 14.074, ..src(Kind::Ft8, -128.0) },
+        chain: &[],
+        wide: false,
+    },
+    Preset {
+        name: ("Echoes: OFDM against QPSK", "Yansıma: OFDM ve QPSK"),
+        text: (
+            "A reflection arrives a little later and cuts wandering notches into the channel. OFDM corrects each subcarrier on its own and stays readable. Select the modulator and change to QPSK: the constellation falls apart.",
+            "Biraz geç gelen yansıma kanalda gezinen çukurlar açar. OFDM her alt taşıyıcıyı ayrı düzeltir ve okunur kalır. Modülatörü seçip QPSK’ya geç: takımyıldız dağılır.",
+        ),
+        src: || src(Kind::Ofdm, -20.0),
+        chain: &[(Type::Echo, true, &[])],
+        wide: false,
+    },
+    Preset {
+        name: ("SSB up to QO-100", "QO-100’e SSB çıkışı"),
+        text: (
+            "Two watts on 2400.25 MHz, a dish with 24 dBi, and 38 600 km to the satellite: the path takes 192 dB. The Levels view follows the signal down to the receiver in orbit. Antenna figures are round numbers.",
+            "2400,25 MHz’te iki watt, 24 dBi’lik çanak ve uyduya 38 600 km: yol 192 dB götürür. Seviyeler görünümü sinyali yörüngedeki alıcıya kadar izler. Anten değerleri yuvarlaktır.",
+        ),
+        src: || Source { fc_mhz: 2400.25, ..src(Kind::Ssb, -7.0) },
+        chain: &[
+            (Type::Pa, true, &[(0, 40.0), (2, 15.0)]),
+            (Type::Path, true, &[(0, 38600.0), (1, 41.0)]),
+            (Type::Lna, true, &[(0, 35.0), (1, 2.0)]),
         ],
         wide: false,
     },
