@@ -53,6 +53,28 @@ Turkish. A setup file (*File*, *Save setup*) helps to show what you saw.
 
 On Linux the sound output needs the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
 
+## Where the calculations come from
+
+The formulas are the standard ones of RF and communications engineering, written in their usual form:
+
+| Subject | Basis |
+|---|---|
+| Noise floor | kTB at 290 K, -174 dBm/Hz |
+| Noise figure of the chain | Friis formula for noise (1944) |
+| Radio path | Friis transmission equation (1946), free space |
+| IM3 and compression | definition of the third-order intercept point; hard saturation after Rapp (1991) |
+| Sidebands of FM, spurs of a dirty LO | Bessel functions |
+| ADC | quantisation noise, 6.02 dB per bit + 1.76 dB |
+| FT8 | published timing, tones and sync patterns of the protocol |
+| Shape of the hard saturation | our own measurement of an LNA module |
+
+Some values are typical figures, not those of a certain product: the loss of RG-58, the input IP2 of 20 dB
+above the IP3, the LO power that leaks through the mixer.
+
+`cargo test` checks the results, most of them against these formulas ([tests/physics.rs](tests/physics.rs)).
+For further reading: Pozar, *Microwave Engineering*; Razavi, *RF Microelectronics*; Proakis, *Digital
+Communications*. StageScope is made for learning and does not replace professional design software.
+
 ## Compared with real hardware
 
 Signals from StageScope were sent into a cable with an AD9361 radio and read with a tinySA Ultra. The

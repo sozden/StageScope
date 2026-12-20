@@ -53,6 +53,28 @@ Hata gördüyseniz ya da eklenmesini istediğiniz bir sinyal veya ekipman varsa 
 
 Linux'ta ses çıkışı için ALSA başlık dosyaları gerekir (Debian ve Ubuntu'da `libasound2-dev`).
 
+## Hesapların dayanağı
+
+Formüller RF ve haberleşme mühendisliğinin standart formülleridir, bilinen hâlleriyle yazıldı:
+
+| Konu | Dayanak |
+|---|---|
+| Gürültü tabanı | 290 K'de kTB, -174 dBm/Hz |
+| Zincirin gürültü sayısı | Friis gürültü formülü (1944) |
+| Telsiz yolu | Friis iletim denklemi (1946), boş uzay |
+| IM3 ve sıkışma | üçüncü derece kesişim noktasının tanımı; sert doyum için Rapp (1991) |
+| FM yan bantları, kirli LO'nun izleri | Bessel fonksiyonları |
+| ADC | kuantalama gürültüsü, bit başına 6,02 dB + 1,76 dB |
+| FT8 | protokolün yayımlanmış zamanlaması, tonları ve eşleme desenleri |
+| Sert doyumun biçimi | bir LNA modülünde yaptığımız ölçüm |
+
+Bazı değerler belli bir ürünün değil, tipik değerlerdir: RG-58 kaybı, giriş IP2'nin IP3'ten 20 dB yukarıda
+olması, karıştırıcıdan sızan LO gücü.
+
+`cargo test` sonuçları denetler, çoğunu bu formüllerle karşılaştırır ([tests/physics.rs](tests/physics.rs)).
+Daha çok okumak için: Pozar, *Microwave Engineering*; Razavi, *RF Microelectronics*; Proakis, *Digital
+Communications*. StageScope öğrenmek için yapıldı, profesyonel tasarım programlarının yerini tutmaz.
+
 ## Gerçek donanımla karşılaştırma
 
 StageScope'un sinyalleri AD9361'li bir telsizle kabloya verildi ve tinySA Ultra ile okundu. Seviye bir kez
